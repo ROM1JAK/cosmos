@@ -40,8 +40,10 @@ const DEFAULT_ADMIN_CODE = 'ADMIN';
 const ADMIN_CODE = (typeof process.env.ADMIN_CODE === 'string' && process.env.ADMIN_CODE.trim())
 	? process.env.ADMIN_CODE.trim()
 	: DEFAULT_ADMIN_CODE;
-if (ADMIN_CODE === DEFAULT_ADMIN_CODE) {
-	console.warn('ATTENTION : variable ADMIN_CODE absente, utilisation du code admin par defaut (non securise). Definissez ADMIN_CODE en production.');
+// Le code admin par defaut est public : l'elevation admin est desactivee tant que ADMIN_CODE n'est pas defini
+const ADMIN_ELEVATION_ENABLED = ADMIN_CODE !== DEFAULT_ADMIN_CODE;
+if (!ADMIN_ELEVATION_ENABLED) {
+	console.warn('ATTENTION : variable ADMIN_CODE absente : elevation admin desactivee (les comptes deja admin restent admin). Definissez ADMIN_CODE pour l\'activer.');
 }
 const mongoURI = process.env.MONGO_URI;
 
@@ -85,6 +87,12 @@ const Stock = require('./models/Stock');
 // ========== [WIKI] ==========
 const WikiPage = require('./models/WikiPage');
 const initSocketHandlers = require('./socketHandler');
+const { createIdentityService } = require('./identity');
+
+// Identite publique : toute emission Socket.IO est filtree (code secret -> id public, champs sensibles retires)
+const identity = createIdentityService({ User });
+identity.installEmitFilter(io, require('socket.io').Socket);
+identity.startAutoRefresh(mongoose);
 
 const MESSAGE_ARCHIVE_AFTER_DAYS = Math.max(1, Number(process.env.MESSAGE_ARCHIVE_AFTER_DAYS || 45));
 const MESSAGE_ARCHIVE_BATCH_SIZE = Math.max(100, Number(process.env.MESSAGE_ARCHIVE_BATCH_SIZE || 500));
@@ -1101,6 +1109,8 @@ initSocketHandlers({
 	io,
 	mongoose,
 	ADMIN_CODE,
+	ADMIN_ELEVATION_ENABLED,
+	identity,
 	MESSAGE_ARCHIVE_PAGE_SIZE,
 	User,
 	Character,

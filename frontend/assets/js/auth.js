@@ -34,19 +34,26 @@ function submitLogin() {
 
 function logoutUser() {
 	if (confirm('Déconnexion ?')) {
-		localStorage.removeItem('rp_username');
-		localStorage.removeItem('rp_code');
-		localStorage.removeItem('saved_char_id');
-		localStorage.removeItem('last_tab');
-		localStorage.removeItem('last_tab_time');
-		localStorage.removeItem('last_tab_user_id');
-		location.reload();
+		let token = null;
+		try {
+			token = localStorage.getItem('rp_token');
+			['rp_username', 'rp_code', 'rp_token', 'saved_char_id', 'last_tab', 'last_tab_time', 'last_tab_user_id']
+				.forEach(key => localStorage.removeItem(key));
+		} catch (_error) { /* stockage indisponible */ }
+		// Revoque le jeton de session cote serveur avant de recharger (repli apres 800 ms)
+		let reloaded = false;
+		const reload = () => { if (!reloaded) { reloaded = true; location.reload(); } };
+		socket.emit('logout_session', { token }, reload);
+		setTimeout(reload, 800);
 	}
 }
 
 function openUserSettingsModal() {
 	document.getElementById('settingsUsernameInput').value = USERNAME || '';
-	document.getElementById('settingsCodeInput').value = PLAYER_ID || '';
+	// Le code secret n'est plus jamais renvoye par le serveur : champ masque
+	const codeInput = document.getElementById('settingsCodeInput');
+	if (codeInput) { codeInput.value = ''; codeInput.placeholder = 'Code secret (masqué)'; }
+	if (typeof renderAdminElevationControls === 'function') renderAdminElevationControls();
 	document.getElementById('settings-msg').textContent = '';
 	const w = document.getElementById('admin-alert-btn-wrapper');
 	if (w) {
@@ -119,12 +126,14 @@ function sendOmbraMessage() {
 
 function appendOmbraMessage(id, alias, content, date, isSelf) {
 	const messages = document.getElementById('ombra-messages');
+	if (!messages) return;
 	const div = document.createElement('div');
 	div.className = `ombra-msg ${isSelf ? 'ombra-self' : ''}`;
 	div.id = `ombra-${id}`;
 	const canDel = isSelf || IS_ADMIN;
-	const delBtn = canDel ? `<button class="ombra-del-btn" onclick="deleteOmbraMsg('${id}')" title="Supprimer"><i class="fa-solid fa-trash"></i></button>` : '';
-	div.innerHTML = `<span class="ombra-alias">${alias}</span><span class="ombra-content">${escapeHtml(content)}</span><span class="ombra-time">${date}</span>${delBtn}`;
+	const safeId = String(id ?? '').replace(/[^a-zA-Z0-9_-]/g, '');
+	const delBtn = canDel ? `<button class="ombra-del-btn" onclick="deleteOmbraMsg('${safeId}')" title="Supprimer"><i class="fa-solid fa-trash"></i></button>` : '';
+	div.innerHTML = `<span class="ombra-alias">${escapeHtml(alias)}</span><span class="ombra-content">${escapeHtml(content)}</span><span class="ombra-time">${escapeHtml(date)}</span>${delBtn}`;
 	messages.appendChild(div);
 	messages.scrollTop = messages.scrollHeight;
 }
@@ -141,8 +150,16 @@ function syncAdminNavVisibility() {
 }
 
 function checkAutoLogin() {
-	const savedUser = localStorage.getItem('rp_username');
-	const savedCode = localStorage.getItem('rp_code');
-	if (savedUser && savedCode) socket.emit('login_request', { username: savedUser, code: savedCode });
+	let savedUser = null;
+	let savedCode = null;
+	let savedToken = null;
+	try {
+		savedUser = localStorage.getItem('rp_username');
+		savedCode = localStorage.getItem('rp_code');
+		savedToken = localStorage.getItem('rp_token');
+	} catch (_error) { /* stockage indisponible (mode privé, cookies bloqués) */ }
+	// Jeton de session opaque (prioritaire) ; ancien rp_code : une derniere connexion puis migration vers un jeton
+	if (savedToken) socket.emit('login_with_token', { token: savedToken });
+	else if (savedUser && savedCode) socket.emit('login_request', { username: savedUser, code: savedCode });
 	else openLoginModal();
 }

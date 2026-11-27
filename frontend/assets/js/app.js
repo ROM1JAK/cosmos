@@ -13,6 +13,7 @@ let currentDmTarget = null;
 let PLAYER_ID; 
 let USERNAME; 
 let IS_ADMIN = false;
+let CAN_ELEVATE_ADMIN = false;
 let currentContext = null; 
 let typingTimeout = null;
 let unreadRooms = new Set();
@@ -1387,9 +1388,15 @@ socket.on('ombra_message_deleted', (msgId) => {
 });
 
 socket.on('login_success', (data) => {
-    localStorage.setItem('rp_username', data.username);
-    localStorage.setItem('rp_code', data.userId);
-    USERNAME = data.username; PLAYER_ID = data.userId; IS_ADMIN = data.isAdmin;
+    // PLAYER_ID = id PUBLIC du compte (User._id). Le code secret n'est plus jamais stocke cote client :
+    // l'auto-login utilise un jeton de session opaque (rp_token), l'ancien rp_code est supprime.
+    try {
+        localStorage.setItem('rp_username', data.username);
+        if(data.sessionToken) localStorage.setItem('rp_token', data.sessionToken);
+        localStorage.removeItem('rp_code');
+    } catch (_error) { /* stockage indisponible */ }
+    USERNAME = data.username; PLAYER_ID = data.userId; IS_ADMIN = !!data.isAdmin;
+    CAN_ELEVATE_ADMIN = !!data.canElevateAdmin;
     ombraAlias = data.ombraAlias || null;
     
     if(data.uiTheme) changeTheme(data.uiTheme);
@@ -1404,6 +1411,63 @@ socket.on('login_success', (data) => {
     localStorage.setItem('last_tab_user_id', PLAYER_ID);
     switchView(getRecentReturnView());
 });
+socket.on('login_token_invalid', () => {
+    // Jeton expire / revoque : on l'oublie et on redemande les identifiants
+    try { localStorage.removeItem('rp_token'); } catch (_error) { /* stockage indisponible */ }
+    openLoginModal();
+});
+socket.on('admin_elevate_result', (result) => {
+    const msgEl = document.getElementById('settings-msg');
+    if(result && result.success) {
+        IS_ADMIN = true;
+        syncAdminNavVisibility();
+        const w = document.getElementById('admin-alert-btn-wrapper');
+        if(w) w.classList.remove('hidden');
+        if(msgEl) msgEl.textContent = 'Droits admin activés.';
+    } else if(msgEl) {
+        msgEl.textContent = (result && result.error) || 'Élévation refusée.';
+    }
+    renderAdminElevationControls();
+});
+socket.on('room_access_denied', (roomId) => {
+    if(String(roomId) === String(currentRoomId) && currentRoomId !== 'global') joinRoom('global');
+});
+// Elevation admin explicite (remplace l'ancien "se connecter avec le code admin sur n'importe quel compte")
+function renderAdminElevationControls() {
+    const modal = document.getElementById('user-settings-modal');
+    if(!modal) return;
+    let block = document.getElementById('admin-elevation-block');
+    const shouldShow = !!PLAYER_ID && !IS_ADMIN && CAN_ELEVATE_ADMIN;
+    if(!shouldShow) { if(block) block.remove(); return; }
+    if(block) return;
+    block = document.createElement('div');
+    block.id = 'admin-elevation-block';
+    block.style.marginTop = '8px';
+    const input = document.createElement('input');
+    input.type = 'password';
+    input.id = 'adminElevationCodeInput';
+    input.className = 'modal-input';
+    input.placeholder = 'Code administrateur';
+    input.autocomplete = 'off';
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'btn-secondary full-width';
+    btn.innerHTML = '<i class="fa-solid fa-user-shield"></i> Activer les droits admin';
+    btn.addEventListener('click', requestAdminElevation);
+    input.addEventListener('keydown', (e) => { if(e.key === 'Enter') requestAdminElevation(); });
+    block.appendChild(input);
+    block.appendChild(btn);
+    const anchor = document.getElementById('settings-msg');
+    if(anchor && anchor.parentNode) anchor.parentNode.insertBefore(block, anchor);
+    else modal.querySelector('.modal-box')?.appendChild(block);
+}
+function requestAdminElevation() {
+    const input = document.getElementById('adminElevationCodeInput');
+    const code = input ? input.value.trim() : '';
+    if(!code) return;
+    socket.emit('admin_elevate', { code });
+    if(input) input.value = '';
+}
 socket.on('login_error', (msg) => { const el = document.getElementById('login-error-msg'); if(!el) return; el.textContent = msg; el.style.display = 'block'; });
 socket.on('post_error', (msg) => { if(msg) alert(msg); });
 socket.on('username_change_success', (newName) => { USERNAME = newName; localStorage.setItem('rp_username', newName); document.getElementById('player-id-display').textContent = `Compte : ${USERNAME}`; document.getElementById('settings-msg').textContent = "OK !"; });

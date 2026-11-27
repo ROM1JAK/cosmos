@@ -1,8 +1,12 @@
+const { safeEqual } = require('./identity');
+
 module.exports = function initSocketHandlers(deps) {
   const {
     io,
     mongoose,
     ADMIN_CODE,
+    ADMIN_ELEVATION_ENABLED,
+    identity,
     MESSAGE_ARCHIVE_PAGE_SIZE,
     User,
     Character,
@@ -94,14 +98,75 @@ module.exports = function initSocketHandlers(deps) {
         return user && user.isAdmin ? user : null;
     }
 
-    // Utilisateur agissant : la session socket (login) en priorite ; sinon le code secret fourni
-    // (modele historique "le code secret vaut authentification"), toujours force en chaine.
-    async function resolveActor(socket, claimedOwnerId) {
-        const claimed = asString(claimedOwnerId);
-        const sessionUser = await getSocketUser(socket);
-        if(sessionUser && (!claimed || claimed === sessionUser.secretCode)) return sessionUser;
-        if(!claimed) return null;
-        return User.findOne({ secretCode: claimed });
+    // Utilisateur agissant : UNIQUEMENT la session socket (login). Les champs ownerId / userId /
+    // requesterId envoyes par le client sont ignores pour l'autorisation (ce sont des ids publics).
+    async function resolveActor(socket, _ignoredClaimedId) {
+        return getSocketUser(socket);
+    }
+
+    // Proprietaire (code secret stocke en base) a utiliser pour une ressource creee par `actor`.
+    // Un admin peut agir pour un autre compte en fournissant son id public ; sinon : le compte connecte.
+    function resolveOwnerCode(actor, claimedPublicId) {
+        if(!actor) return null;
+        if(actor.isAdmin) {
+            const claimedCode = identity.codeForPublicId(asString(claimedPublicId));
+            if(claimedCode) return claimedCode;
+        }
+        return actor.secretCode;
+    }
+
+    // Salons prives : si allowedCharacters est renseigne, seuls le createur, les admins et les
+    // proprietaires d'un personnage autorise (par _id ou par nom) y accedent.
+    async function canAccessRoom(user, rawRoomId) {
+        const roomId = asString(rawRoomId);
+        if(!roomId) return false;
+        // Rooms techniques reservees au serveur (notifications ciblees, Ombra)
+        if(roomId.startsWith('owner:') || roomId === 'ombra') return false;
+        const safeId = asId(roomId);
+        if(!safeId) return true;
+        const room = await Room.findById(safeId).select('_id creatorId allowedCharacters').lean();
+        if(!room) return true;
+        const allowed = Array.isArray(room.allowedCharacters) ? room.allowedCharacters.map(asString).filter(Boolean) : [];
+        if(!allowed.length) return true;
+        if(!user) return false;
+        if(user.isAdmin || (room.creatorId && room.creatorId === user.secretCode)) return true;
+        const allowedIds = allowed.filter(id => OBJECT_ID_PATTERN.test(id));
+        const count = await Character.countDocuments({
+            ownerId: user.secretCode,
+            $or: [{ _id: { $in: allowedIds } }, { name: { $in: allowed } }]
+        });
+        return count > 0;
+    }
+
+    // Sockets connectees des proprietaires des deux personnages d'une conversation privee
+    async function getCharDmParticipantSocketIds(senderCharId, targetCharId) {
+        const ids = [asId(senderCharId), asId(targetCharId)].filter(Boolean);
+        if(ids.length !== 2) return [];
+        const chars = await Character.find({ _id: { $in: ids } }).select('ownerUsername').lean();
+        const usernames = new Set(chars.map(char => char.ownerUsername).filter(Boolean));
+        return Object.entries(onlineUsers).filter(([, username]) => usernames.has(username)).map(([socketId]) => socketId);
+    }
+
+    function parseCharDmRoomId(roomId) {
+        const match = /^char_dm_([a-f0-9]{24})_([a-f0-9]{24})$/i.exec(asString(roomId));
+        return match ? [match[1], match[2]] : null;
+    }
+
+    // Anti force brute (par socket) sur les tentatives de connexion / elevation
+    const AUTH_MAX_FAILURES = 8;
+    const AUTH_LOCK_MS = 60 * 1000;
+    function isAuthLocked(socket) {
+        const state = socket.data.authFailures;
+        if(!state) return false;
+        if(state.lockedUntil && Date.now() < state.lockedUntil) return true;
+        if(state.lockedUntil && Date.now() >= state.lockedUntil) socket.data.authFailures = null;
+        return false;
+    }
+    function recordAuthFailure(socket) {
+        const state = socket.data.authFailures || { count: 0, lockedUntil: 0 };
+        state.count += 1;
+        if(state.count >= AUTH_MAX_FAILURES) { state.lockedUntil = Date.now() + AUTH_LOCK_MS; state.count = 0; }
+        socket.data.authFailures = state;
     }
 
     function canManage(user, resourceOwnerId) {
@@ -287,51 +352,128 @@ module.exports = function initSocketHandlers(deps) {
       }
   });
 
+  // Ouvre la session socket pour `user` et renvoie au client son id PUBLIC (jamais le code secret).
+  async function completeLogin(socket, user, { issueToken }) {
+      // Generer alias Ombra persistant si absent
+      if (!user.ombraAlias) {
+          const num = Math.floor(Math.random() * 900) + 100;
+          user.ombraAlias = `User#${num}`;
+      }
+      if (user.isNew || user.isModified()) await user.save();
+      identity.remember(user);
+      await Character.updateMany({ ownerId: user.secretCode, ownerUsername: { $ne: user.username } }, { ownerUsername: user.username });
+      onlineUsers[socket.id] = user.username;
+      socket.data.userId = String(user._id);
+      // Room privee par proprietaire : permet l'envoi cible des notifications
+      const ownerRoom = getOwnerRoom(user.secretCode);
+      if(socket.data.ownerRoom && socket.data.ownerRoom !== ownerRoom) socket.leave(socket.data.ownerRoom);
+      socket.data.ownerRoom = ownerRoom;
+      socket.join(ownerRoom);
+      socket.data.authFailures = null;
+      broadcastUserList();
+      const sessionToken = issueToken ? await identity.issueSessionToken(user) : undefined;
+      const response = {
+          username: user.username,
+          userId: String(user._id),
+          isAdmin: !!user.isAdmin,
+          uiTheme: user.uiTheme || 'default',
+          ombraAlias: user.ombraAlias,
+          canElevateAdmin: !!ADMIN_ELEVATION_ENABLED
+      };
+      if(sessionToken) response.sessionToken = sessionToken;
+      socket.emit('login_success', response);
+  }
+
+  // Connexion par pseudo + code secret (formulaire). Le code admin ne donne PLUS acces aux comptes des autres.
   socket.on('login_request', async (payload) => {
       try {
+          if(isAuthLocked(socket)) return socket.emit('login_error', "Trop de tentatives, réessayez dans une minute.");
           const username = asString(payload?.username).trim();
           const code = asString(payload?.code);
           if(!username || !code || username.length > 100 || code.length > 200) return socket.emit('login_error', "Identifiants invalides.");
           let user = await User.findOne({ username: username });
-          const isAdmin = (code === ADMIN_CODE);
           if (user) {
-              if (user.secretCode !== code && !isAdmin) return socket.emit('login_error', "Mot de passe incorrect.");
-              if(isAdmin && !user.isAdmin) user.isAdmin = true;
+              if (!safeEqual(user.secretCode || '', code)) {
+                  recordAuthFailure(socket);
+                  return socket.emit('login_error', "Mot de passe incorrect.");
+              }
           } else {
+              // Le code admin n'est pas un mot de passe de compte (il sert uniquement a l'elevation)
+              if (safeEqual(code, ADMIN_CODE)) return socket.emit('login_error', "Ce code est réservé, choisissez-en un autre.");
               const existingCode = await User.findOne({ secretCode: code }).select('_id').lean();
-              if(existingCode) return socket.emit('login_error', "Code dÃ©jÃ  pris.");
-              user = new User({ username, secretCode: code, isAdmin });
+              if(existingCode) return socket.emit('login_error', "Code déjà pris.");
+              user = new User({ username, secretCode: code, isAdmin: false });
           }
-          // GÃ©nÃ©rer alias Ombra persistant si absent
-          if (!user.ombraAlias) {
-              const num = Math.floor(Math.random() * 900) + 100;
-              user.ombraAlias = `User#${num}`;
-          }
-          if (user.isNew || user.isModified()) await user.save();
-          // Utiliser le vrai code du compte (et non le code saisi, qui peut etre le code admin)
-          await Character.updateMany({ ownerId: user.secretCode, ownerUsername: { $ne: user.username } }, { ownerUsername: user.username });
-          onlineUsers[socket.id] = user.username;
-          // Room privee par proprietaire : permet l'envoi cible des notifications
-          const ownerRoom = getOwnerRoom(user.secretCode);
-          if(socket.data.ownerRoom && socket.data.ownerRoom !== ownerRoom) socket.leave(socket.data.ownerRoom);
-          socket.data.ownerRoom = ownerRoom;
-          socket.join(ownerRoom);
-          broadcastUserList();
-          socket.emit('login_success', { username: user.username, userId: user.secretCode, isAdmin: user.isAdmin, uiTheme: user.uiTheme || 'default', ombraAlias: user.ombraAlias });
+          await completeLogin(socket, user, { issueToken: true });
       } catch (e) { console.error(e); socket.emit('login_error', "Erreur serveur."); }
+  });
+
+  // Connexion automatique par jeton de session opaque (remplace le code stocke dans localStorage)
+  socket.on('login_with_token', async (payload) => {
+      try {
+          if(isAuthLocked(socket)) return socket.emit('login_token_invalid');
+          const token = asString(isPlainObject(payload) ? payload.token : payload);
+          const user = token ? await identity.findUserBySessionToken(token) : null;
+          if(!user) {
+              recordAuthFailure(socket);
+              return socket.emit('login_token_invalid');
+          }
+          await completeLogin(socket, user, { issueToken: false });
+      } catch (e) { console.error(e); socket.emit('login_token_invalid'); }
+  });
+
+  // Deconnexion : revoque le jeton de cet appareil
+  socket.on('logout_session', async (payload, ack) => {
+      const token = asString(isPlainObject(payload) ? payload.token : payload);
+      try {
+          if(token) await identity.revokeSessionToken(token);
+      } finally {
+          if(typeof ack === 'function') ack(true);
+      }
+      delete onlineUsers[socket.id];
+      if(socket.data.ownerRoom) socket.leave(socket.data.ownerRoom);
+      socket.data.ownerRoom = null;
+      socket.data.userId = null;
+      broadcastUserList();
+  });
+
+  // Elevation admin explicite : l'utilisateur deja connecte (avec son propre code) saisit ADMIN_CODE.
+  socket.on('admin_elevate', async (payload) => {
+      const user = await getSocketUser(socket);
+      if(!user) return socket.emit('admin_elevate_result', { success: false, error: 'Connexion requise.' });
+      if(user.isAdmin) return socket.emit('admin_elevate_result', { success: true, isAdmin: true });
+      if(!ADMIN_ELEVATION_ENABLED) return socket.emit('admin_elevate_result', { success: false, error: "Élévation désactivée : ADMIN_CODE n'est pas configuré sur le serveur." });
+      if(isAuthLocked(socket)) return socket.emit('admin_elevate_result', { success: false, error: 'Trop de tentatives, réessayez dans une minute.' });
+      const code = asString(isPlainObject(payload) ? payload.code : payload);
+      if(!code || code.length > 200 || !safeEqual(code, ADMIN_CODE)) {
+          recordAuthFailure(socket);
+          return socket.emit('admin_elevate_result', { success: false, error: 'Code admin incorrect.' });
+      }
+      await User.updateOne({ _id: user._id }, { isAdmin: true });
+      user.isAdmin = true;
+      socket.emit('admin_elevate_result', { success: true, isAdmin: true });
+      await logAdminAction({
+          actorUser: user,
+          actionType: 'admin_granted',
+          targetType: 'user',
+          targetId: String(user._id),
+          targetLabel: user.username,
+          message: `${user.username} s'est élevé administrateur (code admin)`,
+          meta: { redirectView: 'admin', redirectData: { userId: String(user._id) } }
+      });
   });
 
   socket.on('change_username', async (payload) => {
       try {
-          const userId = asString(payload?.userId);
           const newUsername = asString(payload?.newUsername).trim();
-          if (!userId || !newUsername || newUsername.length > 100) return socket.emit('username_change_error', "Pseudo invalide.");
-          const actor = await resolveActor(socket, userId);
-          if (!actor || actor.secretCode !== userId) return socket.emit('username_change_error', "Non autorisÃ©.");
+          if (!newUsername || newUsername.length > 100) return socket.emit('username_change_error', "Pseudo invalide.");
+          // Compte modifie = celui de la session (payload.userId ignore)
+          const actor = await getSocketUser(socket);
+          if (!actor) return socket.emit('username_change_error', "Non autorisÃ©.");
           const existing = await User.findOne({ username: newUsername }).select('_id').lean();
           if (existing) return socket.emit('username_change_error', "Pseudo pris.");
           await User.updateOne({ _id: actor._id }, { username: newUsername });
-          await Character.updateMany({ ownerId: userId }, { ownerUsername: newUsername });
+          await Character.updateMany({ ownerId: actor.secretCode }, { ownerUsername: newUsername });
           onlineUsers[socket.id] = newUsername;
           broadcastUserList();
           socket.emit('username_change_success', newUsername);
@@ -340,8 +482,10 @@ module.exports = function initSocketHandlers(deps) {
 
   socket.on('disconnect', () => { delete onlineUsers[socket.id]; broadcastUserList(); });
 
-  socket.on('request_initial_data', async (rawUserId) => {
-      const userId = asString(rawUserId);
+  socket.on('request_initial_data', async () => {
+      // Donnees personnelles : uniquement celles du compte connecte (l'argument client est ignore)
+      const sessionUser = await getSocketUser(socket);
+      const userId = sessionUser ? sessionUser.secretCode : '';
       // Requetes lancees en parallele, emissions conservees dans le meme ordre
       const [rooms, feed, timeline, liveNews, tension, activeAlert, myChars, notifs] = await Promise.all([
           Room.find(),
@@ -406,7 +550,7 @@ module.exports = function initSocketHandlers(deps) {
     const actor = await resolveActor(socket, data.ownerId);
     if(!actor) return;
     // Un non-admin ne peut creer que pour son propre compte
-    const ownerId = (actor.isAdmin && asString(data.ownerId)) ? asString(data.ownerId) : actor.secretCode;
+    const ownerId = resolveOwnerCode(actor, data.ownerId);
     const count = await Character.countDocuments({ ownerId });
     if (count >= 20) return; 
     // Liste blanche : pas d'injection de followers, followerCountDisplay, _id...
@@ -430,9 +574,8 @@ module.exports = function initSocketHandlers(deps) {
       if(!existingChar) return;
       // Autorisation : seul le proprietaire (ou un admin) peut modifier le personnage
       if(!canManage(actor, existingChar.ownerId)) return;
-      data.ownerId = asString(data.ownerId) || actor.secretCode;
       data.originalName = asString(data.originalName);
-      const effectiveOwnerId = existingChar.ownerId || data.ownerId;
+      const effectiveOwnerId = existingChar.ownerId || actor.secretCode;
       const previousCompanies = Array.isArray(existingChar.companies)
           ? existingChar.companies.map(company => (company?.toObject ? company.toObject() : { ...company }))
           : [];
@@ -461,7 +604,7 @@ module.exports = function initSocketHandlers(deps) {
           io.emit('char_updated', updatedChar.toObject());
           io.emit('stocks_updated', await getEnrichedStocks());
       }
-      socket.emit('my_chars_data', await Character.find({ ownerId: data.ownerId }));
+      socket.emit('my_chars_data', await Character.find({ ownerId: actor.secretCode }));
       io.emit('force_history_refresh', { roomId: data.currentRoomId });
       io.emit('reload_posts'); 
   });
@@ -870,15 +1013,21 @@ module.exports = function initSocketHandlers(deps) {
       socket.emit('my_char_convos', await enrichCharConversations(convos));
   });
 
-  socket.on('char_dm_typing_start', (data) => {
-      if(!isPlainObject(data) || !data.roomId) return;
-      socket.broadcast.emit('display_char_dm_typing', data);
-  });
+  // Indicateur "en train d'ecrire" des MP entre personnages : envoye seulement aux proprietaires
+  // des deux personnages de la conversation (et non plus a tous les clients).
+  async function relayCharDmTyping(data, eventName) {
+      if(!isPlainObject(data)) return;
+      const roomId = asString(data.roomId);
+      const charIds = parseCharDmRoomId(roomId);
+      if(!charIds) return;
+      if(!(await canAccessCharDm(socket, charIds[0], charIds[1]))) return;
+      const payload = { roomId, label: asString(data.label).slice(0, 120) };
+      const socketIds = await getCharDmParticipantSocketIds(charIds[0], charIds[1]);
+      socketIds.filter(id => id !== socket.id).forEach(id => io.to(id).emit(eventName, payload));
+  }
 
-  socket.on('char_dm_typing_stop', (data) => {
-      if(!isPlainObject(data) || !data.roomId) return;
-      socket.broadcast.emit('hide_char_dm_typing', data);
-  });
+  socket.on('char_dm_typing_start', (data) => relayCharDmTyping(data, 'display_char_dm_typing'));
+  socket.on('char_dm_typing_stop', (data) => relayCharDmTyping(data, 'hide_char_dm_typing'));
 
   socket.on('follow_character', async (payload) => {
       const followerCharId = asId(payload?.followerCharId);
@@ -939,14 +1088,22 @@ module.exports = function initSocketHandlers(deps) {
       io.emit('rooms_data', await Room.find());
       io.emit('force_room_exit', rawRoomId);
   });
-  socket.on('join_room', (roomId) => { if (typeof roomId === 'string' && roomId) socket.join(roomId); });
+  socket.on('join_room', async (roomId) => {
+      if (typeof roomId !== 'string' || !roomId || roomId.length > 200) return;
+      // Salons prives : verification de allowedCharacters ; rooms techniques (owner:*, ombra) interdites
+      if (!(await canAccessRoom(await getSocketUser(socket), roomId))) return socket.emit('room_access_denied', roomId);
+      socket.join(roomId);
+  });
   socket.on('leave_room', (roomId) => { if (typeof roomId === 'string' && roomId) socket.leave(roomId); });
   
   socket.on('request_history', async (data) => {
       const isObj = isPlainObject(data);
       const roomId = asString(isObj ? data.roomId : data);
       if(!roomId) return;
-      const requesterId = isObj ? asString(data.userId) : '';
+      const sessionUser = await getSocketUser(socket);
+      if(!(await canAccessRoom(sessionUser, roomId))) return socket.emit('room_access_denied', roomId);
+      // Messages cibles : ceux du compte connecte uniquement (data.userId ignore)
+      const requesterId = sessionUser ? sessionUser.secretCode : '';
       const page = isObj ? data.page : 0;
       const pageSize = isObj ? data.pageSize : 20;
       const query = { roomId: roomId };
@@ -993,12 +1150,13 @@ module.exports = function initSocketHandlers(deps) {
       socket.emit('dm_contacts_data', Array.from(contacts));
   });
   socket.on('dm_delete_history', async (payload) => {
-      const userId = asString(payload?.userId);
       const targetName = asString(payload?.targetName);
-      if(!userId || !targetName) return;
-      const actor = await resolveActor(socket, userId);
-      if(!actor || (actor.secretCode !== userId && !actor.isAdmin)) return;
-      await Message.deleteMany({ ownerId: userId, targetName: targetName });
+      if(!targetName) return;
+      const actor = await getSocketUser(socket);
+      if(!actor) return;
+      // Un admin peut viser un autre compte via son id public ; sinon : son propre historique
+      const ownerCode = resolveOwnerCode(actor, payload?.userId);
+      await Message.deleteMany({ ownerId: ownerCode, targetName: targetName });
       io.emit('force_history_refresh', { roomId: 'global' }); 
   });
 
@@ -1036,7 +1194,8 @@ module.exports = function initSocketHandlers(deps) {
     // Liste blanche (pas de _id / timestamp / edited forges) et ownerId impose cote serveur
     const msgData = pickFields(rawMsgData, MESSAGE_RP_FIELDS);
     msgData.roomId = roomId;
-    msgData.ownerId = (actor.isAdmin && asString(rawMsgData.ownerId)) ? asString(rawMsgData.ownerId) : actor.secretCode;
+    if (!(await canAccessRoom(actor, roomId))) return socket.emit('room_access_denied', roomId);
+    msgData.ownerId = resolveOwnerCode(actor, rawMsgData.ownerId);
     if (msgData.targetName !== undefined) msgData.targetName = asString(msgData.targetName);
     if (msgData.senderName !== undefined) msgData.senderName = asString(msgData.senderName);
     if (msgData.content !== undefined) msgData.content = asString(msgData.content);
@@ -1044,7 +1203,15 @@ module.exports = function initSocketHandlers(deps) {
     if (msgData.senderName === "Narrateur" && !actor.isAdmin) return;
     if (msgData.targetName) { const targetChar = await Character.findOne({ name: msgData.targetName }).sort({_id: -1}).select('ownerId').lean(); if (targetChar) msgData.targetOwnerId = targetChar.ownerId; }
     const savedMsg = await new Message(msgData).save();
-    io.to(roomId).emit('message_rp', savedMsg);
+    if (msgData.targetName) {
+        // Message cible (aparte) : seulement l'auteur et le destinataire presents dans le salon
+        const recipientRooms = new Set([getOwnerRoom(msgData.ownerId), msgData.targetOwnerId ? getOwnerRoom(msgData.targetOwnerId) : null].filter(Boolean));
+        const roomSockets = await io.in(roomId).fetchSockets();
+        roomSockets.filter(s => recipientRooms.has(s.data?.ownerRoom)).forEach(s => s.emit('message_rp', savedMsg));
+        if (!roomSockets.some(s => s.id === socket.id)) socket.emit('message_rp', savedMsg);
+    } else {
+        io.to(roomId).emit('message_rp', savedMsg);
+    }
     const replyToId = asId(msgData.replyTo?.id);
     if (replyToId) {
         const originalMsg = await Message.findById(replyToId).select('ownerId').lean();
@@ -1096,7 +1263,7 @@ module.exports = function initSocketHandlers(deps) {
       if(!actor) return socket.emit('post_error', 'Connexion requise pour publier.');
       // Liste blanche : likes, commentaires, Une, compteur de likes... ne sont pas fixables par le client
       const postData = pickFields(rawPostData, POST_CREATE_FIELDS);
-      postData.ownerId = (actor.isAdmin && asString(rawPostData.ownerId)) ? asString(rawPostData.ownerId) : actor.secretCode;
+      postData.ownerId = resolveOwnerCode(actor, rawPostData.ownerId);
       if(actor.isAdmin && rawPostData.likeCountDisplay !== undefined) postData.likeCountDisplay = asString(rawPostData.likeCountDisplay);
       postData.authorCharId = asString(postData.authorCharId);
       postData.repostPostId = asString(postData.repostPostId);
@@ -1200,12 +1367,11 @@ module.exports = function initSocketHandlers(deps) {
 
   socket.on('delete_post', async (payload) => {
       const postId = asId(typeof payload === 'string' ? payload : payload?.postId);
-      const ownerId = typeof payload === 'string' ? '' : asString(payload?.ownerId);
       if(!postId) return;
       const post = await Post.findById(postId);
       if(!post) return;
-      // ownerId force en chaine : un objet { $ne: null } matchait n'importe quel utilisateur (admin compris)
-      const requester = await resolveActor(socket, ownerId);
+      // Autorisation par la session uniquement (payload.ownerId ignore)
+      const requester = await getSocketUser(socket);
       const isAdmin = !!requester?.isAdmin;
       if(!requester || (post.ownerId !== requester.secretCode && !isAdmin)) return;
       await Post.findByIdAndDelete(postId);
@@ -1235,7 +1401,7 @@ module.exports = function initSocketHandlers(deps) {
       if(!postId || typeof payload.content !== 'string') return;
       const post = await Post.findById(postId);
       if(!post) return;
-      const actor = await resolveActor(socket, payload.ownerId);
+      const actor = await getSocketUser(socket);
       if(!actor || (post.ownerId !== actor.secretCode && !actor.isAdmin)) return;
       post.content = payload.content;
       if(isPlainObject(payload.articleTheme)) {
@@ -1286,7 +1452,7 @@ module.exports = function initSocketHandlers(deps) {
       const comment = pickFields(payload.comment, COMMENT_FIELDS);
       COMMENT_FIELDS.forEach(field => { if(comment[field] !== undefined && comment[field] !== null) comment[field] = asString(comment[field]); });
       if(comment.authorCharId && !actor.isAdmin && !(await getOwnedCharacter(actor, comment.authorCharId))) return;
-      comment.ownerId = (actor.isAdmin && asString(payload.comment.ownerId)) ? asString(payload.comment.ownerId) : actor.secretCode;
+      comment.ownerId = resolveOwnerCode(actor, payload.comment.ownerId);
       comment.id = new mongoose.Types.ObjectId().toString();
       // $push atomique (pas de perte de commentaires concurrents)
       const post = await Post.findByIdAndUpdate(postId, { $push: { comments: comment } }, { new: true });
@@ -1297,13 +1463,12 @@ module.exports = function initSocketHandlers(deps) {
   socket.on('delete_comment', async (payload) => {
       const postId = asId(payload?.postId);
       const commentId = asString(payload?.commentId);
-      const ownerId = asString(payload?.ownerId);
       if(!postId || !commentId) return;
       const post = await Post.findById(postId).select('_id ownerId authorName comments');
       if(!post) return;
       const comment = post.comments.find(c => c.id === commentId);
       if(!comment) return;
-      const requester = await resolveActor(socket, ownerId);
+      const requester = await getSocketUser(socket);
       if(!requester) return;
       const isAdmin = !!requester.isAdmin;
       if(comment.ownerId !== requester.secretCode && post.ownerId !== requester.secretCode && !isAdmin) return;
@@ -1363,21 +1528,22 @@ module.exports = function initSocketHandlers(deps) {
       await emitPostUpdated(post);
   });
   
-  socket.on('mark_notifications_read', async (rawUserId) => {
-      const userId = asString(rawUserId);
-      if(!userId) return;
-      await Notification.updateMany({ targetOwnerId: userId, isRead: false }, { isRead: true });
+  socket.on('mark_notifications_read', async () => {
+      const user = await getSocketUser(socket);
+      if(!user) return;
+      await Notification.updateMany({ targetOwnerId: user.secretCode, isRead: false }, { isRead: true });
       socket.emit('notifications_read_confirmed');
   });
   socket.on('typing_start', (data) => { if(isPlainObject(data) && typeof data.roomId === 'string') socket.to(data.roomId).emit('display_typing', data); });
   socket.on('typing_stop', (data) => { if(isPlainObject(data) && typeof data.roomId === 'string') socket.to(data.roomId).emit('hide_typing', data); });
   
   socket.on('save_theme', async (payload) => {
-      const userId = asString(payload?.userId);
       const theme = asString(payload?.theme);
-      if(!userId || !theme) return;
-      await User.updateOne({ secretCode: userId }, { uiTheme: theme.slice(0, 50) });
-      socket.emit('theme_saved', payload.theme);
+      if(!theme) return;
+      const user = await getSocketUser(socket);
+      if(!user) return;
+      await User.updateOne({ _id: user._id }, { uiTheme: theme.slice(0, 50) });
+      socket.emit('theme_saved', theme);
   });
 
   socket.on('typing_feed_start', (data) => { socket.broadcast.emit('display_feed_typing', data); });
@@ -1487,18 +1653,19 @@ module.exports = function initSocketHandlers(deps) {
       const content = asString(payload?.content);
       const date = asString(payload?.date);
       if(!alias || !content) return;
-      const actor = await resolveActor(socket, payload?.ownerId);
-      const msg = new OmbraMessage({ alias, content, date, ownerId: actor ? actor.secretCode : null });
+      const actor = await getSocketUser(socket);
+      // Alias impose par le serveur pour un compte connecte (pas d'usurpation d'alias)
+      const effectiveAlias = (actor && actor.ombraAlias) || alias;
+      const msg = new OmbraMessage({ alias: effectiveAlias, content, date, ownerId: actor ? actor.secretCode : null });
       await msg.save();
-      io.to('ombra').emit('ombra_message', { _id: msg._id.toString(), alias, content, date, ownerId: null });
+      io.to('ombra').emit('ombra_message', { _id: msg._id.toString(), alias: effectiveAlias, content, date, ownerId: null });
   });
   socket.on('ombra_delete_message', async (payload) => {
       const msgId = asId(payload?.msgId);
-      const requesterId = asString(payload?.requesterId);
-      if(!msgId || !requesterId) return;
+      if(!msgId) return;
       const msg = await OmbraMessage.findById(msgId);
       if(!msg) return;
-      const user = await resolveActor(socket, requesterId);
+      const user = await getSocketUser(socket);
       if(!user) return;
       if(msg.ownerId === user.secretCode || user.isAdmin) {
           await OmbraMessage.findByIdAndDelete(msgId);
@@ -2683,6 +2850,10 @@ module.exports = function initSocketHandlers(deps) {
       const removedChars = await Character.find({ ownerId: target.secretCode }).select('_id').lean();
       await Character.deleteMany({ ownerId: target.secretCode });
       await User.deleteOne({ _id: target._id });
+      identity.forget(target);
+      // Ferme les sessions ouvertes du compte supprime
+      Object.entries(onlineUsers).forEach(([socketId, name]) => { if(name === target.username) delete onlineUsers[socketId]; });
+      broadcastUserList();
       if(removedChars.length) {
           const removedStocks = await Stock.deleteMany({ charId: { $in: removedChars.map(char => String(char._id)) } });
           if(removedStocks.deletedCount) io.emit('stocks_updated', await getEnrichedStocks());
