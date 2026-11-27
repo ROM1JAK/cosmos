@@ -10,4 +10,6 @@ const WikiPageSchema = new mongoose.Schema({
     updatedAt:  { type: Date, default: Date.now }
 });
 
+WikiPageSchema.index({ category: 1, createdAt: -1 });
+
 module.exports = mongoose.model('WikiPage', WikiPageSchema);

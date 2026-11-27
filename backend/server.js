@@ -36,11 +36,25 @@ app.get('/api/ping', (_req, res) => {
 });
 
 // CONFIGURATION
-const ADMIN_CODE = 'ADMIN';
+const DEFAULT_ADMIN_CODE = 'ADMIN';
+const ADMIN_CODE = (typeof process.env.ADMIN_CODE === 'string' && process.env.ADMIN_CODE.trim())
+	? process.env.ADMIN_CODE.trim()
+	: DEFAULT_ADMIN_CODE;
+if (ADMIN_CODE === DEFAULT_ADMIN_CODE) {
+	console.warn('ATTENTION : variable ADMIN_CODE absente, utilisation du code admin par defaut (non securise). Definissez ADMIN_CODE en production.');
+}
 const mongoURI = process.env.MONGO_URI;
 
+// Mongoose 6 : comportement explicite (evite l'avertissement de depreciation de Mongoose 7)
+mongoose.set('strictQuery', true);
+
+// Filet de securite : une promesse rejetee non geree ne doit jamais faire tomber le serveur (Node >= 15)
+process.on('unhandledRejection', (reason) => {
+	console.error('Promesse rejetee non geree:', reason);
+});
+
 if (!mongoURI) console.error('ERREUR : Variable MONGO_URI manquante.');
-else mongoose.connect(mongoURI, { useNewUrlParser: true, useUnifiedTopology: true })
+else mongoose.connect(mongoURI)
 	.then(() => console.log('Connecte a MongoDB.'))
 	.catch(err => console.error('Erreur MongoDB:', err));
 
@@ -336,9 +350,16 @@ mongoose.connection.once('open', async () => {
 	setTimeout(() => { archiveOldMessages(); }, 10 * 1000);
 	setInterval(() => { archiveOldMessages(); }, MESSAGE_ARCHIVE_INTERVAL_MS);
 
-	for (const c of CITIES_SEED) {
-		const exists = await City.findOne({ name: c.name });
-		if (!exists) await City.create({ ...c, baseEDC: 1000000000000, historyEDC: [{ value: 1000000000000 }] });
+	try {
+		// Une seule requete au lieu d'un findOne par cite
+		const existingCities = await City.find({ name: { $in: CITIES_SEED.map(c => c.name) } }).select('name').lean();
+		const existingNames = new Set(existingCities.map(c => c.name));
+		const missing = CITIES_SEED
+			.filter(c => !existingNames.has(c.name))
+			.map(c => ({ ...c, baseEDC: 1000000000000, historyEDC: [{ value: 1000000000000 }] }));
+		if (missing.length) await City.insertMany(missing, { ordered: false });
+	} catch (error) {
+		console.error('Erreur lors de l\'initialisation des cites:', error);
 	}
 });
 
@@ -350,6 +371,7 @@ async function applyStockValueChange(stock, oldValue, newValue) {
 	if (Math.abs(pct) < 0.00001) return;
 	const amplifiedPct = pct;
 	try {
+		if (!mongoose.Types.ObjectId.isValid(String(stock.charId))) return;
 		const char = await Character.findById(stock.charId);
 		if (!char) return;
 		let changed = false;
@@ -379,7 +401,7 @@ async function getEnrichedStocks() {
 	const stocks = await Stock.find().sort({ companyName: 1 });
 	const charIds = [...new Set(stocks.filter(s => s.charId).map(s => String(s.charId)))];
 	if (!charIds.length) return stocks.map(s => s.toObject());
-	const chars = await Character.find({ _id: { $in: charIds } }).select('_id companies capital');
+	const chars = await Character.find({ _id: { $in: charIds.filter(id => mongoose.Types.ObjectId.isValid(id)) } }).select('_id companies capital').lean();
 	const charMap = {};
 	chars.forEach(c => { charMap[String(c._id)] = c; });
 	return stocks.map(s => {
@@ -433,7 +455,7 @@ async function syncCharacterStocksWithCompanies(char, previousCompanies = []) {
 }
 
 async function syncCharacterCompanyFromStock(stock, previousCompanyName = null) {
-	if (!stock?.charId) return null;
+	if (!stock?.charId || !mongoose.Types.ObjectId.isValid(String(stock.charId))) return null;
 	const char = await Character.findById(stock.charId);
 	if (!char || !Array.isArray(char.companies) || !char.companies.length) return null;
 	const matchNames = [previousCompanyName, stock.companyName].filter(Boolean).map(String);
@@ -449,6 +471,10 @@ async function syncCharacterCompanyFromStock(stock, previousCompanyName = null) 
 	return char;
 }
 
+function getOwnerRoom(ownerId) {
+	return `owner:${String(ownerId)}`;
+}
+
 function broadcastUserList() {
 	const uniqueNames = [...new Set(Object.values(onlineUsers))];
 	io.emit('update_user_list', uniqueNames);
@@ -458,19 +484,21 @@ async function createNotification(targetId, type, content, fromName, redirectVie
 	if (!targetId || targetId === ADMIN_CODE) return;
 	const notif = new Notification({ targetOwnerId: targetId, type, content, fromName, redirectView, redirectData });
 	await notif.save();
-	io.emit('notification_dispatch', notif);
+	// Envoi cible : seules les sockets du destinataire (room rejointe au login) recoivent la notif,
+	// au lieu de diffuser toutes les notifications a tous les clients.
+	io.to(getOwnerRoom(targetId)).emit('notification_dispatch', notif);
 }
 
 async function getSocketUser(socket) {
-	const username = onlineUsers[socket.id];
-	if (!username) return null;
+	const username = onlineUsers[socket?.id];
+	if (!username || typeof username !== 'string') return null;
 	return User.findOne({ username });
 }
 
 async function emitToAdmins(eventName, payload) {
 	const onlineNames = [...new Set(Object.values(onlineUsers).filter(Boolean))];
 	if (!onlineNames.length) return;
-	const admins = await User.find({ username: { $in: onlineNames }, isAdmin: true }).select('username');
+	const admins = await User.find({ username: { $in: onlineNames }, isAdmin: true }).select('username').lean();
 	const adminNames = new Set(admins.map(user => user.username));
 	Object.entries(onlineUsers).forEach(([socketId, username]) => {
 		if (adminNames.has(username)) io.to(socketId).emit(eventName, payload);
@@ -633,7 +661,10 @@ async function enrichPostsForDisplay(posts) {
 	const authorIds = [...new Set(posts.flatMap(post => [String(post.authorCharId || ''), String(post.quotedPost?.authorCharId || '')]).filter(Boolean))];
 	const authorMap = new Map();
 	if (authorIds.length) {
-		const authors = await Character.find({ _id: { $in: authorIds } }).select('_id name avatar role color partyName partyLogo isOfficial followers followerCountDisplay companies');
+		const validAuthorIds = authorIds.filter(id => mongoose.Types.ObjectId.isValid(id));
+		const authors = validAuthorIds.length
+			? await Character.find({ _id: { $in: validAuthorIds } }).select('_id name avatar role color partyName partyLogo isOfficial followers followerCountDisplay companies').lean()
+			: [];
 		authors.forEach(author => authorMap.set(String(author._id), author));
 	}
 	return posts.map(post => buildDisplayPost(post, authorMap.get(String(post.authorCharId || '')), authorMap));
@@ -955,16 +986,39 @@ async function buildCosmosTension() {
 	};
 }
 
-async function broadcastCosmosTension() {
-	io.emit('cosmos_tension_data', await buildCosmosTension());
+// Regroupe les diffusions rapprochees (ex. rafale de posts) en un seul calcul + emit.
+// Les appelants n'attendent plus le calcul : erreurs journalisees, jamais propagees.
+function createCoalescedBroadcaster(name, task, delayMs = 400) {
+	let timer = null;
+	return function scheduleBroadcast() {
+		if (!timer) {
+			timer = setTimeout(async () => {
+				timer = null;
+				try {
+					await task();
+				} catch (error) {
+					console.error(`Erreur diffusion ${name}:`, error);
+				}
+			}, delayMs);
+		}
+		return Promise.resolve();
+	};
 }
+
+const broadcastCosmosTension = createCoalescedBroadcaster('cosmos_tension', async () => {
+	io.emit('cosmos_tension_data', await buildCosmosTension());
+});
 
 async function buildWorldTimeline(limit = 28) {
 	const [posts, articles, events, logs] = await Promise.all([
-		Post.find({ isArticle: { $ne: true }, isLiveNews: { $ne: true } }).sort({ timestamp: -1 }).limit(12),
-		Post.find({ isArticle: true }).sort({ isHeadline: -1, timestamp: -1 }).limit(10),
-		Event.find().sort({ timestamp: -1, _id: -1 }).limit(10),
-		AdminLog.find({ includeInTimeline: true, timelineType: { $ne: 'market' } }).sort({ createdAt: -1 }).limit(12)
+		Post.find({ isArticle: { $ne: true }, isLiveNews: { $ne: true } })
+			.select('_id timestamp isBreakingNews isAnonymous authorName content')
+			.sort({ timestamp: -1 }).limit(12).lean(),
+		Post.find({ isArticle: true })
+			.select('_id timestamp urgencyLevel isSponsored content journalName')
+			.sort({ isHeadline: -1, timestamp: -1 }).limit(10).lean(),
+		Event.find().sort({ timestamp: -1, _id: -1 }).limit(10).lean(),
+		AdminLog.find({ includeInTimeline: true, timelineType: { $ne: 'market' } }).sort({ createdAt: -1 }).limit(12).lean()
 	]);
 
 	const items = [
@@ -1019,9 +1073,9 @@ async function buildWorldTimeline(limit = 28) {
 		.slice(0, limit);
 }
 
-async function broadcastWorldTimeline() {
+const broadcastWorldTimeline = createCoalescedBroadcaster('world_timeline', async () => {
 	io.emit('world_timeline_data', await buildWorldTimeline());
-}
+});
 
 async function logAdminAction({ actorUser, actionType, targetType, targetId = '', targetLabel = '', message, meta = {}, includeInTimeline = false, timelineType = '', timelineTone = '' }) {
 	if (!actorUser || !message) return null;
@@ -1089,9 +1143,11 @@ initSocketHandlers({
 	applyStockValueChange,
 	syncCharacterStocksWithCompanies,
 	syncCharacterCompanyFromStock,
-	broadcastUserList
+	broadcastUserList,
+	getOwnerRoom
 });
 
-http.listen(process.env.PORT || 3000, () => console.log('Serveur lance sur http://localhost:3000'));
+const PORT = process.env.PORT || 3000;
+http.listen(PORT, () => console.log(`Serveur lance sur http://localhost:${PORT}`));
 
 module.exports = { app, http, io, mongoose };

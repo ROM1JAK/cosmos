@@ -6,4 +6,6 @@ const OmbraMessageSchema = new mongoose.Schema({
     timestamp: { type: Date, default: Date.now }
 });
 
+OmbraMessageSchema.index({ timestamp: -1 });
+
 module.exports = mongoose.model('OmbraMessage', OmbraMessageSchema);

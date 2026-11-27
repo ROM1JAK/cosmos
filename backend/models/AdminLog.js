@@ -14,4 +14,8 @@ const AdminLogSchema = new mongoose.Schema({
     timelineTone: { type: String, default: '' }
 }, { timestamps: true });
 
+AdminLogSchema.index({ createdAt: -1 });
+AdminLogSchema.index({ includeInTimeline: 1, createdAt: -1 });
+AdminLogSchema.index({ timelineType: 1, createdAt: -1 });
+
 module.exports = mongoose.model('AdminLog', AdminLogSchema);

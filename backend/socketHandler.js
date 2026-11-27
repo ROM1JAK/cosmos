@@ -45,12 +45,195 @@ module.exports = function initSocketHandlers(deps) {
     applyStockValueChange,
         syncCharacterStocksWithCompanies,
         syncCharacterCompanyFromStock,
-    broadcastUserList
+    broadcastUserList,
+    getOwnerRoom
   } = deps;
+
+    // ---------- Helpers de validation / autorisation ----------
+    const OBJECT_ID_PATTERN = /^[a-f0-9]{24}$/i;
+    const PROFILE_POSTS_MAX = 500;
+    const MAX_INJECTED_VOTES = 10000;
+    const MAX_MENTION_LOOKUPS = 10;
+
+    function isPlainObject(value) {
+        return !!value && typeof value === 'object' && !Array.isArray(value);
+    }
+
+    // Retourne une chaine (ou '' si la valeur n'est pas une chaine/nombre) : empeche l'injection d'operateurs ($ne, $gt...)
+    function asString(value) {
+        if(typeof value === 'string') return value;
+        if(typeof value === 'number' && Number.isFinite(value)) return String(value);
+        return '';
+    }
+
+    function asId(value) {
+        const str = asString(value).trim();
+        return OBJECT_ID_PATTERN.test(str) ? str : null;
+    }
+
+    function asIndex(value) {
+        const num = Number(value);
+        return Number.isInteger(num) && num >= 0 ? num : -1;
+    }
+
+    function escapeRegex(value) {
+        return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    }
+
+    function pickFields(source, fields) {
+        const out = {};
+        if(!isPlainObject(source)) return out;
+        fields.forEach(field => {
+            if(source[field] !== undefined) out[field] = source[field];
+        });
+        return out;
+    }
+
+    async function requireAdmin(socket) {
+        const user = await getSocketUser(socket);
+        return user && user.isAdmin ? user : null;
+    }
+
+    // Utilisateur agissant : la session socket (login) en priorite ; sinon le code secret fourni
+    // (modele historique "le code secret vaut authentification"), toujours force en chaine.
+    async function resolveActor(socket, claimedOwnerId) {
+        const claimed = asString(claimedOwnerId);
+        const sessionUser = await getSocketUser(socket);
+        if(sessionUser && (!claimed || claimed === sessionUser.secretCode)) return sessionUser;
+        if(!claimed) return null;
+        return User.findOne({ secretCode: claimed });
+    }
+
+    function canManage(user, resourceOwnerId) {
+        if(!user) return false;
+        if(user.isAdmin) return true;
+        return !!resourceOwnerId && String(resourceOwnerId) === String(user.secretCode);
+    }
+
+    async function getOwnedCharacter(user, charId, projection = '_id ownerId ownerUsername name') {
+        const safeId = asId(charId);
+        if(!user || !safeId) return null;
+        const char = await Character.findById(safeId).select(projection).lean();
+        if(!char || !canManage(user, char.ownerId)) return null;
+        return char;
+    }
+
+    function getCharDmRoomId(senderCharId, targetCharId) {
+        return `char_dm_${[String(senderCharId), String(targetCharId)].sort().join('_')}`;
+    }
+
+    async function canAccessCharDm(socket, senderCharId, targetCharId) {
+        const user = await getSocketUser(socket);
+        if(!user) return false;
+        if(user.isAdmin) return true;
+        const ids = [asId(senderCharId), asId(targetCharId)].filter(Boolean);
+        if(ids.length !== 2) return false;
+        const owned = await Character.countDocuments({ _id: { $in: ids }, ownerId: user.secretCode });
+        return owned > 0;
+    }
+
+    async function filterOwnedCharIds(socket, charIds) {
+        if(!Array.isArray(charIds)) return [];
+        const user = await getSocketUser(socket);
+        if(!user) return [];
+        const ids = [...new Set(charIds.map(asId).filter(Boolean))];
+        if(!ids.length) return [];
+        if(user.isAdmin) return ids;
+        const owned = await Character.find({ _id: { $in: ids }, ownerId: user.secretCode }).select('_id').lean();
+        return owned.map(char => String(char._id));
+    }
+
+    async function getDisplayPostAuthor(post) {
+        const authorId = asId(post?.authorCharId);
+        if(!authorId) return null;
+        return Character.findById(authorId).select('isOfficial followers followerCountDisplay companies').lean();
+    }
+
+    async function emitPostUpdated(post) {
+        io.emit('post_updated', buildDisplayPost(post, await getDisplayPostAuthor(post)));
+    }
+
+    // Notifications de mentions @Nom : nombre de recherches borne (evite N requetes regex non indexees)
+    async function notifyMentions(content, excludeOwnerId, buildArgs) {
+        if(typeof content !== 'string' || !content.includes('@')) return;
+        const words = content.split(/\s+/);
+        const notifiedOwners = new Set();
+        let lookups = 0;
+        let i = 0;
+        while (i < words.length && lookups < MAX_MENTION_LOOKUPS * 3) {
+            if (words[i].startsWith('@')) {
+                for (let len = 3; len >= 1; len--) {
+                    if (i + len > words.length) continue;
+                    const potentialName = words.slice(i, i + len).join(' ').replace(/^@/, '').replace(/[^\w\u00C0-\u00FF\s]/g, '').trim();
+                    if (!potentialName) continue;
+                    lookups++;
+                    const mc = await Character.findOne({ name: new RegExp(`^${escapeRegex(potentialName)}$`, 'i') }).select('ownerId').lean();
+                    if (mc && mc.ownerId !== excludeOwnerId && !notifiedOwners.has(mc.ownerId)) {
+                        await createNotification(mc.ownerId, ...buildArgs());
+                        notifiedOwners.add(mc.ownerId);
+                        i += len - 1;
+                        break;
+                    }
+                }
+            }
+            i++;
+        }
+    }
+
+    async function buildAdminUsersPayload() {
+        const users = await User.find({}, 'username isAdmin createdAt secretCode').sort({ username: 1 }).lean();
+        const chars = await Character.find({ ownerId: { $in: users.map(u => u.secretCode) } }).select('name role ownerId avatar color').lean();
+        const charsByOwner = new Map();
+        chars.forEach(char => {
+            const key = char.ownerId || '';
+            if(!charsByOwner.has(key)) charsByOwner.set(key, []);
+            charsByOwner.get(key).push({
+                _id: String(char._id),
+                name: char.name,
+                role: char.role || '',
+                avatar: char.avatar || '',
+                color: char.color || ''
+            });
+        });
+        return users.map(u => ({
+            _id: String(u._id),
+            username: u.username,
+            isAdmin: !!u.isAdmin,
+            createdAt: u.createdAt,
+            characters: charsByOwner.get(u.secretCode) || []
+        }));
+    }
+
+    async function enrichCharConversations(convos) {
+        const otherCharIds = [...new Set(convos.map(conv => String(conv.otherCharId)).filter(id => OBJECT_ID_PATTERN.test(id)))];
+        const chars = otherCharIds.length
+            ? await Character.find({ _id: { $in: otherCharIds } }).select('_id name avatar color role ownerId ownerUsername').lean()
+            : [];
+        const charMap = new Map(chars.map(char => [String(char._id), char]));
+        return convos.map(conv => {
+            const otherChar = charMap.get(String(conv.otherCharId));
+            return {
+                myCharId: conv.myCharId,
+                otherCharId: conv.otherCharId,
+                otherName: otherChar?.name || conv.otherName || 'Inconnu',
+                otherAvatar: otherChar?.avatar || '',
+                otherColor: otherChar?.color || '',
+                otherRole: otherChar?.role || '',
+                otherOwnerId: otherChar?.ownerId || conv.otherOwnerId || '',
+                otherOwnerUsername: otherChar?.ownerUsername || '',
+                lastDate: conv.lastDate,
+                lastContent: conv.lastContent || ''
+            };
+        });
+    }
 
         async function getCharacterProfilePosts(charId) {
             if(!charId) return [];
-            return Post.find({ authorCharId: charId, isArticle: { $ne: true }, isLiveNews: { $ne: true }, isAnonymous: { $ne: true } }).sort({ timestamp: -1 });
+            return Post.find({ authorCharId: charId, isArticle: { $ne: true }, isLiveNews: { $ne: true }, isAnonymous: { $ne: true } }).sort({ timestamp: -1 }).limit(PROFILE_POSTS_MAX);
+        }
+
+        function countCharacterProfilePosts(charId) {
+            return Post.countDocuments({ authorCharId: charId, isArticle: { $ne: true }, isLiveNews: { $ne: true } });
         }
 
     const LIVE_NEWS_LIMIT = 5;
@@ -79,46 +262,75 @@ module.exports = function initSocketHandlers(deps) {
 
     async function emitCharacterProfileData(char) {
             if(!char?._id) return;
-            const postCount = await Post.countDocuments({ authorCharId: char._id, isArticle: { $ne: true }, isLiveNews: { $ne: true } });
-            const lastPosts = await getCharacterProfilePosts(char._id);
-            const charData = char.toObject();
+            const [postCount, lastPosts] = await Promise.all([
+                countCharacterProfilePosts(char._id),
+                getCharacterProfilePosts(char._id)
+            ]);
+            const charData = char.toObject ? char.toObject() : { ...char };
             charData.postCount = postCount;
             charData.lastPosts = lastPosts;
             io.emit('char_profile_data', charData);
     }
 
-  io.on('connection', async (socket) => {  
-  socket.on('login_request', async ({ username, code }) => {
+  io.on('connection', (socket) => {
+  // Enveloppe tous les handlers : une exception (sync ou async) dans un handler est journalisee
+  // au lieu de produire une promesse rejetee non geree (crash du process sous Node >= 15).
+  const rawSocketOn = socket.on.bind(socket);
+  socket.on = (eventName, handler) => rawSocketOn(eventName, (...args) => {
       try {
+          const result = handler(...args);
+          if(result && typeof result.catch === 'function') {
+              result.catch(error => console.error(`[socket:${eventName}]`, error));
+          }
+      } catch (error) {
+          console.error(`[socket:${eventName}]`, error);
+      }
+  });
+
+  socket.on('login_request', async (payload) => {
+      try {
+          const username = asString(payload?.username).trim();
+          const code = asString(payload?.code);
+          if(!username || !code || username.length > 100 || code.length > 200) return socket.emit('login_error', "Identifiants invalides.");
           let user = await User.findOne({ username: username });
           const isAdmin = (code === ADMIN_CODE);
           if (user) {
               if (user.secretCode !== code && !isAdmin) return socket.emit('login_error', "Mot de passe incorrect.");
-              if(isAdmin && !user.isAdmin) { user.isAdmin = true; await user.save(); }
+              if(isAdmin && !user.isAdmin) user.isAdmin = true;
           } else {
-              const existingCode = await User.findOne({ secretCode: code });
+              const existingCode = await User.findOne({ secretCode: code }).select('_id').lean();
               if(existingCode) return socket.emit('login_error', "Code dÃ©jÃ  pris.");
               user = new User({ username, secretCode: code, isAdmin });
-              await user.save();
           }
-          await Character.updateMany({ ownerId: code }, { ownerUsername: username });
           // GÃ©nÃ©rer alias Ombra persistant si absent
           if (!user.ombraAlias) {
               const num = Math.floor(Math.random() * 900) + 100;
               user.ombraAlias = `User#${num}`;
-              await user.save();
           }
+          if (user.isNew || user.isModified()) await user.save();
+          // Utiliser le vrai code du compte (et non le code saisi, qui peut etre le code admin)
+          await Character.updateMany({ ownerId: user.secretCode, ownerUsername: { $ne: user.username } }, { ownerUsername: user.username });
           onlineUsers[socket.id] = user.username;
+          // Room privee par proprietaire : permet l'envoi cible des notifications
+          const ownerRoom = getOwnerRoom(user.secretCode);
+          if(socket.data.ownerRoom && socket.data.ownerRoom !== ownerRoom) socket.leave(socket.data.ownerRoom);
+          socket.data.ownerRoom = ownerRoom;
+          socket.join(ownerRoom);
           broadcastUserList();
           socket.emit('login_success', { username: user.username, userId: user.secretCode, isAdmin: user.isAdmin, uiTheme: user.uiTheme || 'default', ombraAlias: user.ombraAlias });
       } catch (e) { console.error(e); socket.emit('login_error', "Erreur serveur."); }
   });
 
-  socket.on('change_username', async ({ userId, newUsername }) => {
+  socket.on('change_username', async (payload) => {
       try {
-          const existing = await User.findOne({ username: newUsername });
+          const userId = asString(payload?.userId);
+          const newUsername = asString(payload?.newUsername).trim();
+          if (!userId || !newUsername || newUsername.length > 100) return socket.emit('username_change_error', "Pseudo invalide.");
+          const actor = await resolveActor(socket, userId);
+          if (!actor || actor.secretCode !== userId) return socket.emit('username_change_error', "Non autorisÃ©.");
+          const existing = await User.findOne({ username: newUsername }).select('_id').lean();
           if (existing) return socket.emit('username_change_error', "Pseudo pris.");
-          await User.findOneAndUpdate({ secretCode: userId }, { username: newUsername });
+          await User.updateOne({ _id: actor._id }, { username: newUsername });
           await Character.updateMany({ ownerId: userId }, { ownerUsername: newUsername });
           onlineUsers[socket.id] = newUsername;
           broadcastUserList();
@@ -128,20 +340,29 @@ module.exports = function initSocketHandlers(deps) {
 
   socket.on('disconnect', () => { delete onlineUsers[socket.id]; broadcastUserList(); });
 
-  socket.on('request_initial_data', async (userId) => {
-      socket.emit('rooms_data', await Room.find());
-      socket.emit('feed_data', await getFeedPosts());
-      socket.emit('world_timeline_data', await buildWorldTimeline());
-      socket.emit('live_news_data', await getLiveNewsArticles());
-      socket.emit('cosmos_tension_data', await buildCosmosTension());
+  socket.on('request_initial_data', async (rawUserId) => {
+      const userId = asString(rawUserId);
+      // Requetes lancees en parallele, emissions conservees dans le meme ordre
+      const [rooms, feed, timeline, liveNews, tension, activeAlert, myChars, notifs] = await Promise.all([
+          Room.find(),
+          getFeedPosts(),
+          buildWorldTimeline(),
+          getLiveNewsArticles(),
+          buildCosmosTension(),
+          Alert.findOne({ active: true }).sort({ timestamp: -1 }),
+          userId ? Character.find({ ownerId: userId }) : null,
+          userId ? Notification.find({ targetOwnerId: userId }).sort({ timestamp: -1 }).limit(20) : null
+      ]);
+      socket.emit('rooms_data', rooms);
+      socket.emit('feed_data', feed);
+      socket.emit('world_timeline_data', timeline);
+      socket.emit('live_news_data', liveNews);
+      socket.emit('cosmos_tension_data', tension);
       // [NOUVEAU] Envoyer alerte active si existante
-      const activeAlert = await Alert.findOne({ active: true }).sort({ timestamp: -1 });
       if(activeAlert) socket.emit('alert_data', activeAlert);
-      
+
       if(userId) {
-          const myChars = await Character.find({ ownerId: userId });
           socket.emit('my_chars_data', myChars);
-          const notifs = await Notification.find({ targetOwnerId: userId }).sort({ timestamp: -1 }).limit(20);
           socket.emit('notifications_data', notifs);
       }
   });
@@ -162,11 +383,15 @@ module.exports = function initSocketHandlers(deps) {
       socket.emit('cosmos_tension_data', await buildCosmosTension());
   });
 
-  socket.on('get_char_profile', async (charName) => {
+ socket.on('get_char_profile', async (rawCharName) => {
+      const charName = asString(rawCharName);
+      if(!charName) return;
       const char = await Character.findOne({ name: charName }).sort({_id: -1});
       if(char) {
-          const postCount = await Post.countDocuments({ authorCharId: char._id, isArticle: { $ne: true }, isLiveNews: { $ne: true } });
-          const lastPosts = await getCharacterProfilePosts(char._id);
+          const [postCount, lastPosts] = await Promise.all([
+              countCharacterProfilePosts(char._id),
+              getCharacterProfilePosts(char._id)
+          ]);
           const charData = char.toObject(); 
           charData.postCount = postCount;
           charData.lastPosts = lastPosts;
@@ -174,19 +399,39 @@ module.exports = function initSocketHandlers(deps) {
       }
   });
 
+  const CHARACTER_CREATE_FIELDS = ['name', 'role', 'color', 'avatar', 'description', 'partyName', 'partyLogo', 'partyFounder', 'partyCreationDate', 'partyMotto', 'partyDescription', 'isOfficial', 'companies', 'capital', 'politicalRole'];
+
   socket.on('create_char', async (data) => {
-    const count = await Character.countDocuments({ ownerId: data.ownerId });
+    if(!isPlainObject(data)) return;
+    const actor = await resolveActor(socket, data.ownerId);
+    if(!actor) return;
+    // Un non-admin ne peut creer que pour son propre compte
+    const ownerId = (actor.isAdmin && asString(data.ownerId)) ? asString(data.ownerId) : actor.secretCode;
+    const count = await Character.countDocuments({ ownerId });
     if (count >= 20) return; 
-    const user = await User.findOne({ secretCode: data.ownerId });
-    if (user) data.ownerUsername = user.username;
-    const newChar = new Character(data);
+    // Liste blanche : pas d'injection de followers, followerCountDisplay, _id...
+    const charData = pickFields(data, CHARACTER_CREATE_FIELDS);
+    if(charData.companies !== undefined && !Array.isArray(charData.companies)) delete charData.companies;
+    if(charData.capital !== undefined) charData.capital = Number(charData.capital) || 0;
+    charData.ownerId = ownerId;
+    const owner = ownerId === actor.secretCode ? actor : await User.findOne({ secretCode: ownerId }).select('username').lean();
+    if (owner) charData.ownerUsername = owner.username;
+    const newChar = new Character(charData);
     await newChar.save();
     socket.emit('char_created_success', newChar);
   });
   
   socket.on('edit_char', async (data) => {
-      const existingChar = await Character.findById(data.charId);
+      if(!isPlainObject(data)) return;
+      const charId = asId(data.charId);
+      if(!charId) return;
+      const actor = await resolveActor(socket, data.ownerId);
+      const existingChar = await Character.findById(charId);
       if(!existingChar) return;
+      // Autorisation : seul le proprietaire (ou un admin) peut modifier le personnage
+      if(!canManage(actor, existingChar.ownerId)) return;
+      data.ownerId = asString(data.ownerId) || actor.secretCode;
+      data.originalName = asString(data.originalName);
       const effectiveOwnerId = existingChar.ownerId || data.ownerId;
       const previousCompanies = Array.isArray(existingChar.companies)
           ? existingChar.companies.map(company => (company?.toObject ? company.toObject() : { ...company }))
@@ -202,11 +447,15 @@ module.exports = function initSocketHandlers(deps) {
       };
       // Sauvegarder capital, entreprises, et grade politique si fournis
       if(data.capital !== undefined) updateData.capital = Number(data.capital) || 0;
-      if(data.companies !== undefined) updateData.companies = data.companies;
+      if(Array.isArray(data.companies)) updateData.companies = data.companies;
       if(data.politicalRole !== undefined) updateData.politicalRole = data.politicalRole;
-      const updatedChar = await Character.findByIdAndUpdate(data.charId, updateData, { new: true });
-      await Message.updateMany({ senderName: data.originalName, ownerId: effectiveOwnerId }, { $set: { senderName: data.newName, senderRole: data.newRole, senderAvatar: data.newAvatar, senderColor: data.newColor }});
-      await Post.updateMany({ authorName: data.originalName, ownerId: effectiveOwnerId }, { $set: { authorName: data.newName, authorRole: data.newRole, authorAvatar: data.newAvatar, authorColor: data.newColor }});
+      const updatedChar = await Character.findByIdAndUpdate(charId, updateData, { new: true });
+      if(data.originalName) {
+          await Promise.all([
+              Message.updateMany({ senderName: data.originalName, ownerId: effectiveOwnerId }, { $set: { senderName: data.newName, senderRole: data.newRole, senderAvatar: data.newAvatar, senderColor: data.newColor }}),
+              Post.updateMany({ authorName: data.originalName, ownerId: effectiveOwnerId }, { $set: { authorName: data.newName, authorRole: data.newRole, authorAvatar: data.newAvatar, authorColor: data.newColor }})
+          ]);
+      }
       if(updatedChar) {
           await syncCharacterStocksWithCompanies(updatedChar, previousCompanies);
           io.emit('char_updated', updatedChar.toObject());
@@ -217,13 +466,26 @@ module.exports = function initSocketHandlers(deps) {
       io.emit('reload_posts'); 
   });
 
-  socket.on('delete_char', async (charId) => { await Character.findByIdAndDelete(charId); socket.emit('char_deleted_success', charId); });
+  socket.on('delete_char', async (rawCharId) => {
+      const charId = asId(rawCharId);
+      if(!charId) return;
+      const user = await getSocketUser(socket);
+      const char = await Character.findById(charId).select('_id ownerId').lean();
+      if(!char || !canManage(user, char.ownerId)) return;
+      await Character.deleteOne({ _id: charId });
+      socket.emit('char_deleted_success', rawCharId);
+      // Nettoyage des actions orphelines du personnage supprime
+      const removedStocks = await Stock.deleteMany({ charId });
+      if(removedStocks.deletedCount) io.emit('stocks_updated', await getEnrichedStocks());
+  });
 
   // [NOUVEAU] Admin ajoute une entreprise Ã  un personnage
-  socket.on('admin_add_company', async ({ charId, company }) => {
-      const username = onlineUsers[socket.id];
-      const user = username ? await User.findOne({ username }) : null;
-      if(!user || !user.isAdmin) return;
+  socket.on('admin_add_company', async (payload) => {
+      const user = await requireAdmin(socket);
+      if(!user) return;
+      const charId = asId(payload?.charId);
+      const company = pickFields(payload?.company, ['name', 'logo', 'role', 'description', 'headquarters', 'revenue']);
+      if(!charId || !company.name) return;
       const char = await Character.findByIdAndUpdate(
           charId,
           { $push: { companies: company } },
@@ -236,12 +498,19 @@ module.exports = function initSocketHandlers(deps) {
   });
 
   // [NOUVEAU] Admin supprime une entreprise d'un personnage
-  socket.on('admin_remove_company', async ({ charId, companyIndex }) => {
-      const username = onlineUsers[socket.id];
-      const user = username ? await User.findOne({ username }) : null;
-      if(!user || !user.isAdmin) return;
+  socket.on('admin_remove_company', async (payload) => {
+      const user = await requireAdmin(socket);
+      if(!user) return;
+      const charId = asId(payload?.charId);
+      const companyIndex = asIndex(payload?.companyIndex);
+      if(!charId) return;
       const char = await Character.findById(charId);
       if(!char) return;
+      // Index invalide => splice(undefined, 1) supprimait la 1re entreprise
+      if(companyIndex < 0 || companyIndex >= (char.companies?.length || 0)) {
+          socket.emit('admin_action_result', { success: false, error: 'Entreprise introuvable.' });
+          return;
+      }
       const removed = char.companies[companyIndex];
       char.companies.splice(companyIndex, 1);
       await char.save();
@@ -253,9 +522,16 @@ module.exports = function initSocketHandlers(deps) {
   });
 
   // [NOUVEAU] Joueur modifie sa propre bio
-  socket.on('update_char_bio', async ({ charId, bio, ownerId }) => {
-      await Character.findOneAndUpdate({ _id: charId, ownerId: ownerId }, { description: bio });
-      socket.emit('char_bio_updated', { charId, bio });
+  socket.on('update_char_bio', async (payload) => {
+      const charId = asId(payload?.charId);
+      const bio = asString(payload?.bio);
+      if(!charId) return;
+      const actor = await resolveActor(socket, payload?.ownerId);
+      if(!actor) return;
+      const filter = actor.isAdmin ? { _id: charId } : { _id: charId, ownerId: actor.secretCode };
+      const updated = await Character.findOneAndUpdate(filter, { description: bio }, { projection: { _id: 1 } });
+      if(!updated) return;
+      socket.emit('char_bio_updated', { charId: payload.charId, bio });
   });
 
   const parseCompactCountValue = (value) => {
@@ -325,7 +601,11 @@ module.exports = function initSocketHandlers(deps) {
       if(!storedLabel) return;
       char.followerCountDisplay = storedLabel;
       await char.save();
-      socket.emit('char_profile_data', { ...char.toObject(), postCount: await Post.countDocuments({ authorCharId: char._id, isArticle: { $ne: true }, isLiveNews: { $ne: true } }), lastPosts: await getCharacterProfilePosts(char._id) });
+      const [followersPostCount, followersLastPosts] = await Promise.all([
+          countCharacterProfilePosts(char._id),
+          getCharacterProfilePosts(char._id)
+      ]);
+      socket.emit('char_profile_data', { ...char.toObject(), postCount: followersPostCount, lastPosts: followersLastPosts });
       await logAdminAction({
           actorUser: user,
           actionType: 'followers_edited',
@@ -346,7 +626,7 @@ module.exports = function initSocketHandlers(deps) {
       if(!storedLabel) return;
       post.likeCountDisplay = storedLabel;
       await post.save();
-	  io.emit('post_updated', await buildDisplayPost(post, post.authorCharId ? await Character.findById(post.authorCharId).select('isOfficial followers followerCountDisplay companies') : null));
+      await emitPostUpdated(post);
       await logAdminAction({
           actorUser: user,
           actionType: 'post_likes_edited',
@@ -362,11 +642,13 @@ module.exports = function initSocketHandlers(deps) {
   socket.on('admin_edit_capital', async ({ charId, capital }) => {
       const user = await getSocketUser(socket);
       if(!user || !user.isAdmin) return;
-      await Character.findByIdAndUpdate(charId, { capital: Number(capital) || 0 });
-      const char = await Character.findById(charId);
+      const char = await Character.findByIdAndUpdate(charId, { capital: Number(capital) || 0 }, { new: true });
       if(char) {
-          const postCount = await Post.countDocuments({ authorCharId: char._id, isArticle: { $ne: true }, isLiveNews: { $ne: true } });
-          const lastPosts = await Post.find({ authorCharId: char._id, isArticle: { $ne: true }, isLiveNews: { $ne: true }, isAnonymous: { $ne: true } }).sort({ timestamp: -1 }).limit(5);
+          // Meme jeu de posts que les autres emissions de profil (auparavant limite a 5 => profil tronque)
+          const [postCount, lastPosts] = await Promise.all([
+              countCharacterProfilePosts(char._id),
+              getCharacterProfilePosts(char._id)
+          ]);
           const charData = char.toObject(); charData.postCount = postCount; charData.lastPosts = lastPosts;
           socket.emit('char_profile_data', charData);
           await logAdminAction({
@@ -385,9 +667,12 @@ module.exports = function initSocketHandlers(deps) {
   });
 
   // [NOUVEAU] Bandeau d'alerte global (Admin)
-  socket.on('admin_set_alert', async ({ message, color, active }) => {
+  socket.on('admin_set_alert', async (payload) => {
       const user = await getSocketUser(socket);
       if(!user || !user.isAdmin) return;
+      const message = asString(payload?.message);
+      const color = asString(payload?.color);
+      const active = payload?.active;
       await Alert.deleteMany({});
       if(active && message) {
           const alert = new Alert({ message, color: color || 'red', active: true });
@@ -425,13 +710,31 @@ module.exports = function initSocketHandlers(deps) {
   // [NOUVEAU] DM entre personnages
   socket.on('send_char_dm', async (data) => {
       // data: { senderCharId, senderCharName, senderAvatar, senderColor, senderRole, targetCharId, targetCharName, targetOwnerId, ownerId, content, date }
-      const roomId = `char_dm_${[data.senderCharId, data.targetCharId].sort().join('_')}`;
+      if(!isPlainObject(data)) return;
+      const content = asString(data.content);
+      const senderCharId = asId(data.senderCharId);
+      const targetCharId = asId(data.targetCharId);
+      if(!content || !senderCharId || !targetCharId) return;
+      const actor = await resolveActor(socket, data.ownerId);
+      if(!actor) return;
+      const [senderChar, targetChar] = await Promise.all([
+          Character.findById(senderCharId).select('_id ownerId ownerUsername').lean(),
+          Character.findById(targetCharId).select('_id ownerId ownerUsername').lean()
+      ]);
+      // Autorisation : on ne peut ecrire qu'au nom de ses propres personnages
+      if(!senderChar || !targetChar || !canManage(actor, senderChar.ownerId)) return;
+      // Destinataire determine cote serveur (et non d'apres le client)
+      data.targetOwnerId = targetChar.ownerId || '';
+      data.targetOwnerUsername = targetChar.ownerUsername || asString(data.targetOwnerUsername);
+      data.senderOwnerUsername = senderChar.ownerUsername || asString(data.senderOwnerUsername);
+      data.ownerId = senderChar.ownerId || actor.secretCode;
+      const roomId = getCharDmRoomId(senderCharId, targetCharId);
       const msg = new Message({
-          content: data.content, type: 'text',
-          senderName: data.senderCharName, senderColor: data.senderColor, senderAvatar: data.senderAvatar, senderRole: data.senderRole,
-          ownerId: data.ownerId, targetName: data.targetCharName, targetOwnerId: data.targetOwnerId,
-          roomId, isCharDm: true, senderCharId: data.senderCharId, targetCharId: data.targetCharId,
-          date: data.date, timestamp: new Date()
+          content, type: 'text',
+          senderName: asString(data.senderCharName), senderColor: asString(data.senderColor), senderAvatar: asString(data.senderAvatar), senderRole: asString(data.senderRole),
+          ownerId: data.ownerId, targetName: asString(data.targetCharName), targetOwnerId: data.targetOwnerId,
+          roomId, isCharDm: true, senderCharId, targetCharId,
+          date: asString(data.date), timestamp: new Date()
       });
       const saved = await msg.save();
       const payload = saved.toObject();
@@ -464,7 +767,9 @@ module.exports = function initSocketHandlers(deps) {
       );
   });
 
-  socket.on('archive_char_dm_conversation', async ({ senderCharId, targetCharId }) => {
+  socket.on('archive_char_dm_conversation', async (request) => {
+      const senderCharId = asId(request?.senderCharId);
+      const targetCharId = asId(request?.targetCharId);
       if(!senderCharId || !targetCharId) return;
       const user = await getSocketUser(socket);
       if(!user) return;
@@ -476,7 +781,7 @@ module.exports = function initSocketHandlers(deps) {
       const ownsConversation = user.isAdmin || senderChar.ownerId === user.secretCode || targetChar.ownerId === user.secretCode;
       if(!ownsConversation) return;
 
-      const roomId = `char_dm_${[senderCharId, targetCharId].sort().join('_')}`;
+      const roomId = getCharDmRoomId(senderCharId, targetCharId);
       const liveMessages = await Message.find({ roomId, isCharDm: true }).sort({ timestamp: 1 }).lean();
       if(!liveMessages.length) {
           socket.emit('char_dm_archived', { senderCharId: String(senderCharId), targetCharId: String(targetCharId), archivedCount: 0 });
@@ -514,8 +819,12 @@ module.exports = function initSocketHandlers(deps) {
       if(!targetSockets.length) socket.emit('char_dm_archived', payload);
   });
 
-  socket.on('request_char_dm_history', async ({ senderCharId, targetCharId, page = 0, pageSize = 20 }) => {
-      const roomId = `char_dm_${[senderCharId, targetCharId].sort().join('_')}`;
+  socket.on('request_char_dm_history', async (payload) => {
+      const { senderCharId, targetCharId, page = 0, pageSize = 20 } = isPlainObject(payload) ? payload : {};
+      if(!asId(senderCharId) || !asId(targetCharId)) return;
+      // Autorisation : lecture reservee aux proprietaires d'un des deux personnages (ou admin)
+      if(!(await canAccessCharDm(socket, senderCharId, targetCharId))) return;
+      const roomId = getCharDmRoomId(senderCharId, targetCharId);
       const result = await getMessagePage({ roomId, isCharDm: true }, page, pageSize);
       socket.emit('char_dm_history', {
           roomId,
@@ -529,32 +838,18 @@ module.exports = function initSocketHandlers(deps) {
       });
   });
 
-  socket.on('request_archived_char_convos', async ({ myCharIds }) => {
-      if(!myCharIds || !myCharIds.length) return socket.emit('archived_char_convos', []);
+  socket.on('request_archived_char_convos', async (payload) => {
+      // Seuls les personnages de l'utilisateur connecte sont pris en compte (sauf admin)
+      const myCharIds = await filterOwnedCharIds(socket, payload?.myCharIds);
+      if(!myCharIds.length) return socket.emit('archived_char_convos', []);
       const convos = await getLatestCharConversations(MessageArchive, myCharIds);
-      const otherCharIds = [...new Set(convos.map(conv => String(conv.otherCharId)).filter(Boolean))];
-      const chars = await Character.find({ _id: { $in: otherCharIds } }).select('_id name avatar color role ownerId ownerUsername');
-      const charMap = new Map(chars.map(char => [String(char._id), char]));
-      const enriched = convos.map(conv => {
-          const otherChar = charMap.get(String(conv.otherCharId));
-          return {
-              myCharId: conv.myCharId,
-              otherCharId: conv.otherCharId,
-              otherName: otherChar?.name || conv.otherName || 'Inconnu',
-              otherAvatar: otherChar?.avatar || '',
-              otherColor: otherChar?.color || '',
-              otherRole: otherChar?.role || '',
-              otherOwnerId: otherChar?.ownerId || conv.otherOwnerId || '',
-              otherOwnerUsername: otherChar?.ownerUsername || '',
-              lastDate: conv.lastDate,
-              lastContent: conv.lastContent || ''
-          };
-      });
-      socket.emit('archived_char_convos', enriched);
+      socket.emit('archived_char_convos', await enrichCharConversations(convos));
   });
 
-  socket.on('request_archived_char_dm_history', async ({ senderCharId, targetCharId, page = 0, pageSize = MESSAGE_ARCHIVE_PAGE_SIZE }) => {
-      if(!senderCharId || !targetCharId) return;
+  socket.on('request_archived_char_dm_history', async (payload) => {
+      const { senderCharId, targetCharId, page = 0, pageSize = MESSAGE_ARCHIVE_PAGE_SIZE } = isPlainObject(payload) ? payload : {};
+      if(!asId(senderCharId) || !asId(targetCharId)) return;
+      if(!(await canAccessCharDm(socket, senderCharId, targetCharId))) return;
       const result = await getArchivedCharDmPage(senderCharId, targetCharId, page, pageSize);
       socket.emit('archived_char_dm_history', {
           senderCharId,
@@ -568,75 +863,92 @@ module.exports = function initSocketHandlers(deps) {
   });
 
   // RÃ©cupÃ©rer tous les interlocuteurs d'un perso donnÃ©
-  socket.on('request_my_char_convos', async ({ myCharIds }) => {
-      if(!myCharIds || !myCharIds.length) return socket.emit('my_char_convos', []);
+  socket.on('request_my_char_convos', async (payload) => {
+      const myCharIds = await filterOwnedCharIds(socket, payload?.myCharIds);
+      if(!myCharIds.length) return socket.emit('my_char_convos', []);
       const convos = await getLatestCharConversations(Message, myCharIds);
-      const otherCharIds = [...new Set(convos.map(conv => String(conv.otherCharId)).filter(Boolean))];
-      const chars = await Character.find({ _id: { $in: otherCharIds } }).select('_id name avatar color role ownerId ownerUsername');
-      const charMap = new Map(chars.map(char => [String(char._id), char]));
-      const enriched = convos.map(conv => {
-          const otherChar = charMap.get(String(conv.otherCharId));
-          return {
-              myCharId: conv.myCharId,
-              otherCharId: conv.otherCharId,
-              otherName: otherChar?.name || conv.otherName || 'Inconnu',
-              otherAvatar: otherChar?.avatar || '',
-              otherColor: otherChar?.color || '',
-              otherRole: otherChar?.role || '',
-              otherOwnerId: otherChar?.ownerId || conv.otherOwnerId || '',
-              otherOwnerUsername: otherChar?.ownerUsername || '',
-              lastDate: conv.lastDate,
-              lastContent: conv.lastContent || ''
-          };
-      });
-      socket.emit('my_char_convos', enriched);
+      socket.emit('my_char_convos', await enrichCharConversations(convos));
   });
 
   socket.on('char_dm_typing_start', (data) => {
-      if(!data || !data.roomId) return;
+      if(!isPlainObject(data) || !data.roomId) return;
       socket.broadcast.emit('display_char_dm_typing', data);
   });
 
   socket.on('char_dm_typing_stop', (data) => {
-      if(!data || !data.roomId) return;
+      if(!isPlainObject(data) || !data.roomId) return;
       socket.broadcast.emit('hide_char_dm_typing', data);
   });
 
-  socket.on('follow_character', async ({ followerCharId, targetCharId }) => {
-      const targetChar = await Character.findById(targetCharId);
-      const followerChar = await Character.findById(followerCharId);
-      if(!targetChar || !followerChar || String(followerChar._id) === String(targetChar._id)) return;
-      targetChar.followers = getValidFollowerIds(targetChar.followers);
-      const index = targetChar.followers.indexOf(followerCharId);
-      if(index === -1) {
-          targetChar.followers.push(followerCharId);
+  socket.on('follow_character', async (payload) => {
+      const followerCharId = asId(payload?.followerCharId);
+      const targetCharId = asId(payload?.targetCharId);
+      if(!followerCharId || !targetCharId || followerCharId === targetCharId) return;
+      const user = await getSocketUser(socket);
+      // Autorisation : on ne peut suivre qu'avec un de ses propres personnages
+      const followerChar = await getOwnedCharacter(user, followerCharId, '_id ownerId ownerUsername name');
+      if(!followerChar) return;
+      const existingTarget = await Character.findById(targetCharId).select('_id followers').lean();
+      if(!existingTarget) return;
+      const alreadyFollowing = Array.isArray(existingTarget.followers) && existingTarget.followers.includes(followerCharId);
+      // Mise a jour atomique ($addToSet / $pull) : plus de perte d'abonnements en cas de clics simultanes
+      const targetChar = await Character.findByIdAndUpdate(
+          targetCharId,
+          alreadyFollowing ? { $pull: { followers: followerCharId } } : { $addToSet: { followers: followerCharId } },
+          { new: true }
+      );
+      if(!targetChar) return;
+      if(!alreadyFollowing) {
           await createNotification(targetChar.ownerId, 'follow', `(${followerChar.name}) vous suit dÃ©sormais`, followerChar.ownerUsername, 'profile', {
               charName: followerChar.name
           });
-      } 
-      else { targetChar.followers.splice(index, 1); }
-      await targetChar.save();
+      }
+      await cleanupCharacterFollowers(targetChar);
       const charData = targetChar.toObject(); charData.postCount = await Post.countDocuments({ authorCharId: targetChar._id });
       socket.emit('char_profile_updated', charData);
   });
 
-  socket.on('get_followers_list', async (targetCharId) => {
+  socket.on('get_followers_list', async (rawTargetCharId) => {
+      const targetCharId = asId(rawTargetCharId);
+      if(!targetCharId) return socket.emit('followers_list_data', []);
       const char = await Character.findById(targetCharId);
       const validFollowerIds = await cleanupCharacterFollowers(char);
       if(char && validFollowerIds.length > 0) socket.emit('followers_list_data', await Character.find({ _id: { $in: validFollowerIds } }).select('name avatar role ownerUsername'));
       else socket.emit('followers_list_data', []);
   });
 
-  socket.on('create_room', async (roomData) => { await new Room(roomData).save(); io.emit('rooms_data', await Room.find()); });
-  socket.on('delete_room', async (roomId) => { if (roomId === "global") return; await Room.findByIdAndDelete(roomId); await Message.deleteMany({ roomId: roomId }); io.emit('rooms_data', await Room.find()); io.emit('force_room_exit', roomId); });
-  socket.on('join_room', (roomId) => { socket.join(roomId); });
-  socket.on('leave_room', (roomId) => { socket.leave(roomId); });
+  socket.on('create_room', async (roomData) => {
+      if(!isPlainObject(roomData)) return;
+      const actor = await resolveActor(socket, roomData.creatorId);
+      if(!actor) return;
+      const name = asString(roomData.name).trim().slice(0, 100);
+      if(!name) return;
+      const allowedCharacters = Array.isArray(roomData.allowedCharacters) ? roomData.allowedCharacters.map(asString).filter(Boolean) : [];
+      await new Room({ name, creatorId: actor.secretCode, allowedCharacters }).save();
+      io.emit('rooms_data', await Room.find());
+  });
+  socket.on('delete_room', async (rawRoomId) => {
+      const roomId = asId(rawRoomId);
+      if (!roomId) return;
+      const user = await getSocketUser(socket);
+      const room = await Room.findById(roomId).select('_id creatorId').lean();
+      // Autorisation : admin ou createur du salon (supprime aussi tout l'historique)
+      if (!room || !canManage(user, room.creatorId)) return;
+      await Room.deleteOne({ _id: roomId });
+      await Message.deleteMany({ roomId: roomId });
+      io.emit('rooms_data', await Room.find());
+      io.emit('force_room_exit', rawRoomId);
+  });
+  socket.on('join_room', (roomId) => { if (typeof roomId === 'string' && roomId) socket.join(roomId); });
+  socket.on('leave_room', (roomId) => { if (typeof roomId === 'string' && roomId) socket.leave(roomId); });
   
   socket.on('request_history', async (data) => {
-      const roomId = (typeof data === 'object') ? data.roomId : data;
-      const requesterId = (typeof data === 'object') ? data.userId : null;
-      const page = (typeof data === 'object') ? data.page : 0;
-      const pageSize = (typeof data === 'object') ? data.pageSize : 20;
+      const isObj = isPlainObject(data);
+      const roomId = asString(isObj ? data.roomId : data);
+      if(!roomId) return;
+      const requesterId = isObj ? asString(data.userId) : '';
+      const page = isObj ? data.page : 0;
+      const pageSize = isObj ? data.pageSize : 20;
       const query = { roomId: roomId };
       if (requesterId) query.$or = [ { targetName: { $exists: false } }, { targetName: "" }, { ownerId: requesterId }, { targetOwnerId: requesterId } ];
       else query.$or = [{ targetName: { $exists: false } }, { targetName: "" }];
@@ -650,7 +962,14 @@ module.exports = function initSocketHandlers(deps) {
           msgs: result.items
       });
   });
-  socket.on('request_dm_history', async ({ myUsername, targetUsername, page = 0, pageSize = 20 }) => {
+  socket.on('request_dm_history', async (payload) => {
+      const { page = 0, pageSize = 20 } = isPlainObject(payload) ? payload : {};
+      const myUsername = asString(payload?.myUsername);
+      const targetUsername = asString(payload?.targetUsername);
+      if(!myUsername || !targetUsername) return;
+      // Autorisation : on ne lit que ses propres MP (sauf admin)
+      const user = await getSocketUser(socket);
+      if(!user || (user.username !== myUsername && !user.isAdmin)) return;
       const result = await getMessagePage({ roomId: 'dm', $or: [ { senderName: myUsername, targetName: targetUsername }, { senderName: targetUsername, targetName: myUsername } ] }, page, pageSize);
       socket.emit('dm_history_data', {
           target: targetUsername,
@@ -661,20 +980,43 @@ module.exports = function initSocketHandlers(deps) {
           hasMore: result.hasMore
       });
   });
-  socket.on('request_dm_contacts', async (username) => {
-      const messages = await Message.find({ roomId: 'dm', $or: [{ senderName: username }, { targetName: username }] });
-      const contacts = new Set(); messages.forEach(msg => { const other = (msg.senderName === username) ? msg.targetName : msg.senderName; if(other) contacts.add(other); });
+  socket.on('request_dm_contacts', async (rawUsername) => {
+      const username = asString(rawUsername);
+      const user = await getSocketUser(socket);
+      if(!username || !user || (user.username !== username && !user.isAdmin)) return socket.emit('dm_contacts_data', []);
+      // distinct() au lieu de charger tous les messages privés complets en mémoire
+      const [targets, senders] = await Promise.all([
+          Message.distinct('targetName', { roomId: 'dm', senderName: username }),
+          Message.distinct('senderName', { roomId: 'dm', targetName: username })
+      ]);
+      const contacts = new Set([...targets, ...senders].filter(other => other && other !== username));
       socket.emit('dm_contacts_data', Array.from(contacts));
   });
-  socket.on('dm_delete_history', async ({ userId, targetName }) => {
-      await Message.deleteMany({ $or: [ { ownerId: userId, targetName: targetName }, { targetName: targetName, ownerId: userId } ] }); 
+  socket.on('dm_delete_history', async (payload) => {
+      const userId = asString(payload?.userId);
+      const targetName = asString(payload?.targetName);
+      if(!userId || !targetName) return;
+      const actor = await resolveActor(socket, userId);
+      if(!actor || (actor.secretCode !== userId && !actor.isAdmin)) return;
+      await Message.deleteMany({ ownerId: userId, targetName: targetName });
       io.emit('force_history_refresh', { roomId: 'global' }); 
   });
 
   socket.on('send_dm', async (data) => {
-      const senderUser = await User.findOne({ username: data.sender });
-      const targetUser = await User.findOne({ username: data.target });
-      const newMessage = new Message({ content: data.content, type: data.type, senderName: data.sender, ownerId: senderUser ? senderUser.secretCode : null, targetName: data.target, targetOwnerId: targetUser ? targetUser.secretCode : null, roomId: 'dm', date: data.date });
+      if(!isPlainObject(data)) return;
+      const sender = asString(data.sender);
+      const target = asString(data.target);
+      const content = asString(data.content);
+      if(!sender || !target || !content) return;
+      // Anti-usurpation : l'expediteur doit etre l'utilisateur connecte sur cette socket
+      const sessionUser = await getSocketUser(socket);
+      if(!sessionUser || (sessionUser.username !== sender && !sessionUser.isAdmin)) return;
+      data.sender = sender; data.target = target;
+      const [senderUser, targetUser] = await Promise.all([
+          sessionUser.username === sender ? sessionUser : User.findOne({ username: sender }).select('secretCode').lean(),
+          User.findOne({ username: target }).select('secretCode').lean()
+      ]);
+      const newMessage = new Message({ content, type: asString(data.type) || 'text', senderName: sender, ownerId: senderUser ? senderUser.secretCode : null, targetName: target, targetOwnerId: targetUser ? targetUser.secretCode : null, roomId: 'dm', date: asString(data.date) });
       const savedMsg = await newMessage.save();
             const payload = { _id: savedMsg._id, sender: savedMsg.senderName, target: savedMsg.targetName, content: savedMsg.content, type: savedMsg.type, date: savedMsg.date, timestamp: savedMsg.timestamp };
       const targetSockets = Object.keys(onlineUsers).filter(id => onlineUsers[id] === data.target);
@@ -683,46 +1025,97 @@ module.exports = function initSocketHandlers(deps) {
     if (targetUser) await createNotification(targetUser.secretCode, 'reply', `vous a envoyÃ© un message privÃ©`, data.sender, 'dm', { username: data.sender });
   });
 
-  socket.on('message_rp', async (msgData) => {
-    if (!msgData.roomId) return; 
-    if (msgData.senderName === "Narrateur") { const user = await User.findOne({ secretCode: msgData.ownerId }); if (!user || !user.isAdmin) return; }
-    if (msgData.targetName) { const targetChar = await Character.findOne({ name: msgData.targetName }).sort({_id: -1}); if (targetChar) msgData.targetOwnerId = targetChar.ownerId; }
+  const MESSAGE_RP_FIELDS = ['content', 'type', 'senderName', 'senderColor', 'senderAvatar', 'senderRole', 'partyName', 'partyLogo', 'targetName', 'roomId', 'date', 'replyTo'];
+
+  socket.on('message_rp', async (rawMsgData) => {
+    if (!isPlainObject(rawMsgData)) return;
+    const roomId = asString(rawMsgData.roomId);
+    if (!roomId) return; 
+    const actor = await resolveActor(socket, rawMsgData.ownerId);
+    if (!actor) return;
+    // Liste blanche (pas de _id / timestamp / edited forges) et ownerId impose cote serveur
+    const msgData = pickFields(rawMsgData, MESSAGE_RP_FIELDS);
+    msgData.roomId = roomId;
+    msgData.ownerId = (actor.isAdmin && asString(rawMsgData.ownerId)) ? asString(rawMsgData.ownerId) : actor.secretCode;
+    if (msgData.targetName !== undefined) msgData.targetName = asString(msgData.targetName);
+    if (msgData.senderName !== undefined) msgData.senderName = asString(msgData.senderName);
+    if (msgData.content !== undefined) msgData.content = asString(msgData.content);
+    if (!isPlainObject(msgData.replyTo)) delete msgData.replyTo;
+    if (msgData.senderName === "Narrateur" && !actor.isAdmin) return;
+    if (msgData.targetName) { const targetChar = await Character.findOne({ name: msgData.targetName }).sort({_id: -1}).select('ownerId').lean(); if (targetChar) msgData.targetOwnerId = targetChar.ownerId; }
     const savedMsg = await new Message(msgData).save();
-    io.to(msgData.roomId).emit('message_rp', savedMsg);
-    if (msgData.replyTo && msgData.replyTo.id) {
-        const originalMsg = await Message.findById(msgData.replyTo.id);
-        if (originalMsg && originalMsg.ownerId !== msgData.ownerId) await createNotification(originalMsg.ownerId, 'reply', `a rÃ©pondu Ã  votre message`, msgData.senderName, 'chat', { roomId: msgData.roomId });
+    io.to(roomId).emit('message_rp', savedMsg);
+    const replyToId = asId(msgData.replyTo?.id);
+    if (replyToId) {
+        const originalMsg = await Message.findById(replyToId).select('ownerId').lean();
+        if (originalMsg && originalMsg.ownerId !== msgData.ownerId) await createNotification(originalMsg.ownerId, 'reply', `a rÃ©pondu Ã  votre message`, msgData.senderName, 'chat', { roomId });
     }
     // DÃ©tection des mentions @
-    if (msgData.content && msgData.content.includes('@')) {
-        const words = msgData.content.split(/\s+/);
-        const notifiedOwners = new Set();
-        let i = 0;
-        while (i < words.length) {
-            if (words[i].startsWith('@')) {
-                for (let len = 3; len >= 1; len--) {
-                    if (i + len > words.length) continue;
-                        const potentialName = words.slice(i, i + len).join(' ').replace(/^@/, '').replace(/[^\w\u00C0-\u00FF\s]/g, '').trim();
-                    if (!potentialName) continue;
-                    const mc = await Character.findOne({ name: new RegExp(`^${potentialName}$`, 'i') });
-                    if (mc && mc.ownerId !== msgData.ownerId && !notifiedOwners.has(mc.ownerId)) {
-                        await createNotification(mc.ownerId, 'mention', `(${msgData.senderName}) vous a mentionnÃ© dans le chat`, msgData.senderName, 'chat', { roomId: msgData.roomId });
-                        notifiedOwners.add(mc.ownerId);
-                        i += len - 1;
-                        break;
-                    }
-                }
-            }
-            i++;
-        }
-    }
+    await notifyMentions(msgData.content, msgData.ownerId, () => ['mention', `(${msgData.senderName}) vous a mentionnÃ© dans le chat`, msgData.senderName, 'chat', { roomId }]);
   });
-  socket.on('delete_message', async (msgId) => { await Message.findByIdAndDelete(msgId); io.emit('message_deleted', msgId); });
-  socket.on('edit_message', async (data) => { await Message.findByIdAndUpdate(data.id, { content: data.newContent, edited: true }); io.emit('message_updated', { id: data.id, newContent: data.newContent }); });
-  socket.on('admin_clear_room', async (roomId) => { await Message.deleteMany({ roomId: roomId }); io.to(roomId).emit('history_cleared'); });
 
-  socket.on('create_post', async (postData) => {
-      let authorChar = postData.authorCharId ? await Character.findById(postData.authorCharId) : null;
+  // Autorisation : auteur du message ou admin
+  async function getManageableMessage(socket, rawMsgId) {
+      const msgId = asId(rawMsgId);
+      if (!msgId) return null;
+      const user = await getSocketUser(socket);
+      if (!user) return null;
+      const msg = await Message.findById(msgId).select('_id ownerId').lean();
+      if (!msg || !canManage(user, msg.ownerId)) return null;
+      return msg;
+  }
+
+  socket.on('delete_message', async (msgId) => {
+      const msg = await getManageableMessage(socket, msgId);
+      if (!msg) return;
+      await Message.deleteOne({ _id: msg._id });
+      io.emit('message_deleted', msgId);
+  });
+  socket.on('edit_message', async (data) => {
+      if (!isPlainObject(data)) return;
+      const newContent = asString(data.newContent);
+      if (!newContent) return;
+      const msg = await getManageableMessage(socket, data.id);
+      if (!msg) return;
+      await Message.updateOne({ _id: msg._id }, { content: newContent, edited: true });
+      io.emit('message_updated', { id: data.id, newContent });
+  });
+  socket.on('admin_clear_room', async (rawRoomId) => {
+      const roomId = asString(rawRoomId);
+      if (!roomId) return;
+      if (!(await requireAdmin(socket))) return;
+      await Message.deleteMany({ roomId: roomId });
+      io.to(roomId).emit('history_cleared');
+  });
+
+  const POST_CREATE_FIELDS = ['content', 'mediaUrl', 'mediaType', 'authorCharId', 'authorName', 'authorAvatar', 'authorRole', 'authorColor', 'partyName', 'partyLogo', 'repostPostId', 'date', 'isAnonymous', 'isBreakingNews', 'isArticle', 'isLiveNews', 'liveNewsText', 'isSponsored', 'linkedStockId', 'linkedCompanyName', 'journalName', 'journalLogo', 'urgencyLevel', 'articleTheme', 'poll'];
+
+  socket.on('create_post', async (rawPostData) => {
+      if(!isPlainObject(rawPostData)) return;
+      const actor = await resolveActor(socket, rawPostData.ownerId);
+      if(!actor) return socket.emit('post_error', 'Connexion requise pour publier.');
+      // Liste blanche : likes, commentaires, Une, compteur de likes... ne sont pas fixables par le client
+      const postData = pickFields(rawPostData, POST_CREATE_FIELDS);
+      postData.ownerId = (actor.isAdmin && asString(rawPostData.ownerId)) ? asString(rawPostData.ownerId) : actor.secretCode;
+      if(actor.isAdmin && rawPostData.likeCountDisplay !== undefined) postData.likeCountDisplay = asString(rawPostData.likeCountDisplay);
+      postData.authorCharId = asString(postData.authorCharId);
+      postData.repostPostId = asString(postData.repostPostId);
+      if(postData.content !== undefined) postData.content = asString(postData.content);
+      if(postData.articleTheme !== undefined && !isPlainObject(postData.articleTheme)) delete postData.articleTheme;
+      if(isPlainObject(postData.poll) && Array.isArray(postData.poll.options)) {
+          postData.poll = {
+              question: asString(postData.poll.question),
+              options: postData.poll.options.slice(0, 20).map(option => ({ text: asString(option?.text), voters: [] }))
+          };
+      } else {
+          postData.poll = null;
+      }
+      let authorChar = null;
+      if(postData.authorCharId) {
+          authorChar = asId(postData.authorCharId) ? await Character.findById(postData.authorCharId) : null;
+          // Anti-usurpation : on ne publie qu'au nom de ses personnages (sauf admin)
+          if(authorChar ? !canManage(actor, authorChar.ownerId) : !actor.isAdmin) return socket.emit('post_error', 'Personnage invalide.');
+      }
       postData.isLiveNews = !!postData.isLiveNews;
       postData.liveNewsText = String(postData.liveNewsText || '').trim().slice(0, 80);
       if(postData.isLiveNews) {
@@ -741,9 +1134,9 @@ module.exports = function initSocketHandlers(deps) {
           }
       }
       if(postData.repostPostId) {
-          const sourcePost = await Post.findById(postData.repostPostId).lean();
+          const sourcePost = asId(postData.repostPostId) ? await Post.findById(postData.repostPostId).lean() : null;
           if(sourcePost && !sourcePost.isArticle) {
-              const sourceAuthorChar = sourcePost.authorCharId ? await Character.findById(sourcePost.authorCharId).lean() : null;
+              const sourceAuthorChar = asId(sourcePost.authorCharId) ? await Character.findById(sourcePost.authorCharId).select('name avatar role color partyName partyLogo').lean() : null;
               postData.quotedPost = {
                   _id: String(sourcePost._id),
                   content: sourcePost.content || '',
@@ -789,7 +1182,7 @@ module.exports = function initSocketHandlers(deps) {
       
       const validFollowerIds = await cleanupCharacterFollowers(authorChar);
       if(!postData.isLiveNews && authorChar && validFollowerIds.length > 0) {
-          const followersChars = await Character.find({ _id: { $in: validFollowerIds } });
+          const followersChars = await Character.find({ _id: { $in: validFollowerIds } }).select('ownerId').lean();
           const notifiedOwners = new Set();
           for(const f of followersChars) {
               if(!notifiedOwners.has(f.ownerId)) {
@@ -799,39 +1192,22 @@ module.exports = function initSocketHandlers(deps) {
           }
       }
       // DÃ©tection des mentions @ dans les posts
-    if (!postData.isLiveNews && postData.content && postData.content.includes('@') && !postData.isAnonymous) {
-          const words = postData.content.split(/\s+/);
-          const notifiedOwners = new Set();
-          let i = 0;
-          while (i < words.length) {
-              if (words[i].startsWith('@')) {
-                  for (let len = 3; len >= 1; len--) {
-                      if (i + len > words.length) continue;
-                      const potentialName = words.slice(i, i + len).join(' ').replace(/^@/, '').replace(/[^\w\u00C0-\u00FF\s]/g, '').trim();
-                      if (!potentialName) continue;
-                      const mc = await Character.findOne({ name: new RegExp(`^${potentialName}$`, 'i') });
-                      if (mc && mc.ownerId !== postData.ownerId && !notifiedOwners.has(mc.ownerId)) {
-                          await createNotification(mc.ownerId, 'mention', `(${postData.authorName}) vous a mentionnÃ© dans un post`, postData.authorName, 'feed', { postId: String(savedPost._id) });
-                          notifiedOwners.add(mc.ownerId);
-                          i += len - 1;
-                          break;
-                      }
-                  }
-              }
-              i++;
-          }
+    if (!postData.isLiveNews && !postData.isAnonymous) {
+          await notifyMentions(postData.content, postData.ownerId, () => ['mention', `(${postData.authorName}) vous a mentionnÃ© dans un post`, postData.authorName, 'feed', { postId: String(savedPost._id) }]);
       }
       if(displayPost.isArticle) await broadcastWorldTimeline();
   });
 
   socket.on('delete_post', async (payload) => {
-      const postId = typeof payload === 'string' ? payload : payload?.postId;
-      const ownerId = typeof payload === 'string' ? null : payload?.ownerId;
+      const postId = asId(typeof payload === 'string' ? payload : payload?.postId);
+      const ownerId = typeof payload === 'string' ? '' : asString(payload?.ownerId);
+      if(!postId) return;
       const post = await Post.findById(postId);
       if(!post) return;
-      const requester = ownerId ? await User.findOne({ secretCode: ownerId }) : null;
+      // ownerId force en chaine : un objet { $ne: null } matchait n'importe quel utilisateur (admin compris)
+      const requester = await resolveActor(socket, ownerId);
       const isAdmin = !!requester?.isAdmin;
-      if(post.ownerId !== ownerId && !isAdmin) return;
+      if(!requester || (post.ownerId !== requester.secretCode && !isAdmin)) return;
       await Post.findByIdAndDelete(postId);
       io.emit('post_deleted', postId);
             if(post.isArticle || post.isLiveNews) await broadcastLiveNews();
@@ -851,60 +1227,89 @@ module.exports = function initSocketHandlers(deps) {
       }
   });
 
-  socket.on('edit_post', async ({ postId, content, ownerId, articleTheme }) => {
+  const ARTICLE_THEME_KEYS = ['name', 'label', 'paper', 'surface', 'ink', 'muted', 'accent'];
+
+  socket.on('edit_post', async (payload) => {
+      if(!isPlainObject(payload)) return;
+      const postId = asId(payload.postId);
+      if(!postId || typeof payload.content !== 'string') return;
       const post = await Post.findById(postId);
       if(!post) return;
-      if(post.ownerId !== ownerId && !(await User.findOne({ secretCode: ownerId, isAdmin: true }))) return;
-      post.content = content;
-      if(articleTheme && typeof articleTheme === 'object') {
+      const actor = await resolveActor(socket, payload.ownerId);
+      if(!actor || (post.ownerId !== actor.secretCode && !actor.isAdmin)) return;
+      post.content = payload.content;
+      if(isPlainObject(payload.articleTheme)) {
+          const currentTheme = post.articleTheme?.toObject ? post.articleTheme.toObject() : { ...(post.articleTheme || {}) };
           post.articleTheme = {
-              ...post.articleTheme,
-              ...articleTheme
+              ...currentTheme,
+              ...pickFields(payload.articleTheme, ARTICLE_THEME_KEYS)
           };
       }
       post.edited = true;
       await post.save();
-    io.emit('post_updated', await buildDisplayPost(post, post.authorCharId ? await Character.findById(post.authorCharId).select('isOfficial followers followerCountDisplay companies') : null));
+      await emitPostUpdated(post);
         if(post.isArticle || post.isLiveNews) await broadcastLiveNews();
       await broadcastWorldTimeline();
             await broadcastCosmosTension();
   });
 
-  socket.on('like_post', async ({ postId, charId }) => { 
-      const post = await Post.findById(postId);
+  socket.on('like_post', async (payload) => { 
+      const postId = asId(payload?.postId);
+      const charId = asString(payload?.charId);
+      if(!postId || !charId) return;
+      const user = await getSocketUser(socket);
+      if(!user) return;
+      // On ne like qu'avec ses propres personnages (sauf admin)
+      if(!user.isAdmin && !(await getOwnedCharacter(user, charId))) return;
+      // Bascule atomique : evite les pertes de likes en cas de requetes concurrentes
+      let action = 'like';
+      let post = await Post.findOneAndUpdate({ _id: postId, likes: { $ne: charId } }, { $addToSet: { likes: charId } }, { new: true });
+      if(!post) {
+          action = 'unlike';
+          post = await Post.findOneAndUpdate({ _id: postId }, { $pull: { likes: charId } }, { new: true });
+      }
       if(!post) return;
-      const index = post.likes.indexOf(charId);
-      let action = 'unlike';
-      if(index === -1) { post.likes.push(charId); action = 'like'; } 
-      else { post.likes.splice(index, 1); }
-      await post.save();
-    io.emit('post_updated', await buildDisplayPost(post, post.authorCharId ? await Character.findById(post.authorCharId).select('isOfficial followers followerCountDisplay companies') : null));
+      await emitPostUpdated(post);
       if (action === 'like' && post.ownerId) {
-           const likerChar = await Character.findById(charId);
+           const likerChar = asId(charId) ? await Character.findById(charId).select('name').lean() : null;
            await createNotification(post.ownerId, 'like', `(${likerChar ? likerChar.name : "Inconnu"}) a aimÃ© votre post`, "Feed", 'feed', { postId: String(post._id) });
       }
   });
 
-  socket.on('post_comment', async ({ postId, comment }) => {
-      const post = await Post.findById(postId);
-      if(!post) return;
+  const COMMENT_FIELDS = ['authorCharId', 'authorName', 'authorAvatar', 'content', 'mediaUrl', 'mediaType', 'date'];
+
+  socket.on('post_comment', async (payload) => {
+      const postId = asId(payload?.postId);
+      if(!postId || !isPlainObject(payload?.comment)) return;
+      const actor = await resolveActor(socket, payload.comment.ownerId);
+      if(!actor) return;
+      const comment = pickFields(payload.comment, COMMENT_FIELDS);
+      COMMENT_FIELDS.forEach(field => { if(comment[field] !== undefined && comment[field] !== null) comment[field] = asString(comment[field]); });
+      if(comment.authorCharId && !actor.isAdmin && !(await getOwnedCharacter(actor, comment.authorCharId))) return;
+      comment.ownerId = (actor.isAdmin && asString(payload.comment.ownerId)) ? asString(payload.comment.ownerId) : actor.secretCode;
       comment.id = new mongoose.Types.ObjectId().toString();
-      post.comments.push(comment);
-      await post.save();
-    io.emit('post_updated', await buildDisplayPost(post, post.authorCharId ? await Character.findById(post.authorCharId).select('isOfficial followers followerCountDisplay companies') : null));
+      // $push atomique (pas de perte de commentaires concurrents)
+      const post = await Post.findByIdAndUpdate(postId, { $push: { comments: comment } }, { new: true });
+      if(!post) return;
+      await emitPostUpdated(post);
     if (post.ownerId !== comment.ownerId) await createNotification(post.ownerId, 'reply', `(${comment.authorName}) a commentÃ© votre post`, "Feed", 'feed', { postId: String(post._id) });
   });
-  socket.on('delete_comment', async ({ postId, commentId, ownerId }) => {
-      const post = await Post.findById(postId);
+  socket.on('delete_comment', async (payload) => {
+      const postId = asId(payload?.postId);
+      const commentId = asString(payload?.commentId);
+      const ownerId = asString(payload?.ownerId);
+      if(!postId || !commentId) return;
+      const post = await Post.findById(postId).select('_id ownerId authorName comments');
       if(!post) return;
       const comment = post.comments.find(c => c.id === commentId);
       if(!comment) return;
-      const requester = ownerId ? await User.findOne({ secretCode: ownerId }) : null;
-      const isAdmin = !!requester?.isAdmin;
-      if(comment.ownerId !== ownerId && post.ownerId !== ownerId && !isAdmin) return;
-      post.comments = post.comments.filter(c => c.id !== commentId);
-      await post.save();
-    io.emit('post_updated', await buildDisplayPost(post, post.authorCharId ? await Character.findById(post.authorCharId).select('isOfficial followers followerCountDisplay companies') : null));
+      const requester = await resolveActor(socket, ownerId);
+      if(!requester) return;
+      const isAdmin = !!requester.isAdmin;
+      if(comment.ownerId !== requester.secretCode && post.ownerId !== requester.secretCode && !isAdmin) return;
+      const updatedPost = await Post.findByIdAndUpdate(postId, { $pull: { comments: { id: commentId } } }, { new: true });
+      if(!updatedPost) return;
+      await emitPostUpdated(updatedPost);
       if(isAdmin && requester) {
           await logAdminAction({
               actorUser: requester,
@@ -918,35 +1323,61 @@ module.exports = function initSocketHandlers(deps) {
       }
   });
 
-  socket.on('vote_poll', async ({ postId, optionIndex, charId }) => {
-      const post = await Post.findById(postId);
-      if(!post || !post.poll || !post.poll.options[optionIndex]) return;
-      const option = post.poll.options[optionIndex];
-      const voterIndex = option.voters.indexOf(charId);
-      if(voterIndex === -1) option.voters.push(charId); else option.voters.splice(voterIndex, 1);
-      await post.save();
-      io.emit('post_updated', post);
+  socket.on('vote_poll', async (payload) => {
+      const postId = asId(payload?.postId);
+      const optionIndex = asIndex(payload?.optionIndex);
+      const charId = asString(payload?.charId);
+      if(!postId || optionIndex < 0 || !charId) return;
+      const user = await getSocketUser(socket);
+      if(!user) return;
+      if(!user.isAdmin && !(await getOwnedCharacter(user, charId))) return;
+      const votersPath = `poll.options.${optionIndex}.voters`;
+      const existsFilter = { _id: postId, [`poll.options.${optionIndex}`]: { $exists: true } };
+      // Bascule atomique du vote
+      let post = await Post.findOneAndUpdate({ ...existsFilter, [votersPath]: { $ne: charId } }, { $addToSet: { [votersPath]: charId } }, { new: true });
+      if(!post) post = await Post.findOneAndUpdate(existsFilter, { $pull: { [votersPath]: charId } }, { new: true });
+      if(!post) return;
+      // Meme forme enrichie que les autres post_updated (likeCountLabel, authorFollowers...)
+      await emitPostUpdated(post);
   });
 
-  socket.on('admin_inject_vote', async ({ postId, optionIndex, count }) => {
-      const post = await Post.findById(postId);
-      if(!post || !post.poll || !post.poll.options[optionIndex]) return;
-      const loopCount = count || 1;
+  socket.on('admin_inject_vote', async (payload) => {
+      // Autorisation admin manquante auparavant
+      if(!(await requireAdmin(socket))) return;
+      const postId = asId(payload?.postId);
+      const optionIndex = asIndex(payload?.optionIndex);
+      if(!postId || optionIndex < 0) return;
+      // Borne : un count enorme bloquait l'event loop et gonflait le document
+      const loopCount = Math.max(1, Math.min(MAX_INJECTED_VOTES, Math.floor(Number(payload?.count) || 1)));
+      const fakeIds = [];
+      const stamp = Date.now();
       for (let i = 0; i < loopCount; i++) {
-          const fakeId = 'injected_' + Date.now() + '_' + Math.random().toString(36).substr(2,5) + i;
-          post.poll.options[optionIndex].voters.push(fakeId);
+          fakeIds.push('injected_' + stamp + '_' + Math.random().toString(36).substr(2,5) + i);
       }
-      await post.save();
-    io.emit('post_updated', await buildDisplayPost(post, post.authorCharId ? await Character.findById(post.authorCharId).select('isOfficial followers followerCountDisplay companies') : null));
+      const post = await Post.findOneAndUpdate(
+          { _id: postId, [`poll.options.${optionIndex}`]: { $exists: true } },
+          { $push: { [`poll.options.${optionIndex}.voters`]: { $each: fakeIds } } },
+          { new: true }
+      );
+      if(!post) return;
+      await emitPostUpdated(post);
   });
   
-  socket.on('mark_notifications_read', async (userId) => { await Notification.updateMany({ targetOwnerId: userId, isRead: false }, { isRead: true }); socket.emit('notifications_read_confirmed'); });
-  socket.on('typing_start', (data) => { socket.to(data.roomId).emit('display_typing', data); });
-  socket.on('typing_stop', (data) => { socket.to(data.roomId).emit('hide_typing', data); });
+  socket.on('mark_notifications_read', async (rawUserId) => {
+      const userId = asString(rawUserId);
+      if(!userId) return;
+      await Notification.updateMany({ targetOwnerId: userId, isRead: false }, { isRead: true });
+      socket.emit('notifications_read_confirmed');
+  });
+  socket.on('typing_start', (data) => { if(isPlainObject(data) && typeof data.roomId === 'string') socket.to(data.roomId).emit('display_typing', data); });
+  socket.on('typing_stop', (data) => { if(isPlainObject(data) && typeof data.roomId === 'string') socket.to(data.roomId).emit('hide_typing', data); });
   
-  socket.on('save_theme', async ({ userId, theme }) => {
-      await User.findOneAndUpdate({ secretCode: userId }, { uiTheme: theme });
-      socket.emit('theme_saved', theme);
+  socket.on('save_theme', async (payload) => {
+      const userId = asString(payload?.userId);
+      const theme = asString(payload?.theme);
+      if(!userId || !theme) return;
+      await User.updateOne({ secretCode: userId }, { uiTheme: theme.slice(0, 50) });
+      socket.emit('theme_saved', payload.theme);
   });
 
   socket.on('typing_feed_start', (data) => { socket.broadcast.emit('display_feed_typing', data); });
@@ -958,9 +1389,12 @@ module.exports = function initSocketHandlers(deps) {
       socket.emit('presse_data', articles);
   });
 
-  socket.on('set_headline', async ({ postId, value }) => {
+  socket.on('set_headline', async (payload) => {
       const user = await getSocketUser(socket);
       if(!user || !user.isAdmin) return;
+      const postId = asId(payload?.postId);
+      const value = !!payload?.value;
+      if(value && !postId) return;
       await Post.updateMany({ isHeadline: true }, { isHeadline: false });
       if(value) await Post.findByIdAndUpdate(postId, { isHeadline: true });
       const articles = await Post.find({ isArticle: true }).sort({ isHeadline: -1, timestamp: -1 }).limit(50);
@@ -989,8 +1423,7 @@ module.exports = function initSocketHandlers(deps) {
       if(!post || !post.isArticle) return;
       post.isLiveNews = !!value;
       await post.save();
-      const displayPost = await buildDisplayPost(post, post.authorCharId ? await Character.findById(post.authorCharId).select('isOfficial followers followerCountDisplay companies') : null);
-      io.emit('post_updated', displayPost);
+      await emitPostUpdated(post);
       await broadcastLiveNews();
       await broadcastCosmosTension();
   });
@@ -1042,24 +1475,32 @@ module.exports = function initSocketHandlers(deps) {
   });
 
   // OMBRA
-  socket.on('ombra_join', async ({ alias }) => {
+  socket.on('ombra_join', async () => {
       socket.join('ombra');
-      const history = await OmbraMessage.find().sort({ timestamp: -1 }).limit(60);
-      socket.emit('ombra_history', history.reverse());
+      const history = await OmbraMessage.find().sort({ timestamp: -1 }).limit(60).lean();
+      // ownerId = code secret de l'auteur : jamais diffuse (anonymat + fuite d'identifiant). Le client ne l'utilise pas.
+      socket.emit('ombra_history', history.reverse().map(msg => ({ ...msg, ownerId: null })));
   });
   socket.on('ombra_leave', () => { socket.leave('ombra'); });
-  socket.on('ombra_message', async ({ alias, content, date, ownerId }) => {
+  socket.on('ombra_message', async (payload) => {
+      const alias = asString(payload?.alias);
+      const content = asString(payload?.content);
+      const date = asString(payload?.date);
       if(!alias || !content) return;
-      const msg = new OmbraMessage({ alias, content, date, ownerId: ownerId || null });
+      const actor = await resolveActor(socket, payload?.ownerId);
+      const msg = new OmbraMessage({ alias, content, date, ownerId: actor ? actor.secretCode : null });
       await msg.save();
-      io.to('ombra').emit('ombra_message', { _id: msg._id.toString(), alias, content, date, ownerId: msg.ownerId });
+      io.to('ombra').emit('ombra_message', { _id: msg._id.toString(), alias, content, date, ownerId: null });
   });
-  socket.on('ombra_delete_message', async ({ msgId, requesterId }) => {
+  socket.on('ombra_delete_message', async (payload) => {
+      const msgId = asId(payload?.msgId);
+      const requesterId = asString(payload?.requesterId);
+      if(!msgId || !requesterId) return;
       const msg = await OmbraMessage.findById(msgId);
       if(!msg) return;
-      const user = await User.findOne({ secretCode: requesterId });
+      const user = await resolveActor(socket, requesterId);
       if(!user) return;
-      if(msg.ownerId === requesterId || user.isAdmin) {
+      if(msg.ownerId === user.secretCode || user.isAdmin) {
           await OmbraMessage.findByIdAndDelete(msgId);
           io.to('ombra').emit('ombra_message_deleted', msgId);
       }
@@ -1068,7 +1509,7 @@ module.exports = function initSocketHandlers(deps) {
   // Personnages de tous les utilisateurs en ligne (pour sidebar droite)
   socket.on('request_all_chars_online', async () => {
       const onlineNames = new Set(Object.values(onlineUsers));
-      const chars = await Character.find({ ownerUsername: { $in: Array.from(onlineNames) } });
+      const chars = await Character.find({ ownerUsername: { $in: Array.from(onlineNames) } }).select('_id name avatar color role ownerUsername').lean();
       const result = chars.map(c => ({
           _id: c._id, name: c.name, avatar: c.avatar, color: c.color,
           role: c.role, ownerUsername: c.ownerUsername
@@ -1077,9 +1518,11 @@ module.exports = function initSocketHandlers(deps) {
   });
 
   // Chercher des personnages (pour nouvelle conversation MP)
-  socket.on('search_chars', async ({ query }) => {
-      if(!query || query.length < 1) return socket.emit('chars_search_results', []);
-      const chars = await Character.find({ name: { $regex: query, $options: 'i' } }).limit(10);
+  socket.on('search_chars', async (payload) => {
+      const query = asString(payload?.query).trim().slice(0, 100);
+      if(!query) return socket.emit('chars_search_results', []);
+      // Regex echappee : evite l'injection d'operateurs et le ReDoS
+      const chars = await Character.find({ name: { $regex: escapeRegex(query), $options: 'i' } }).select('_id name avatar color role ownerId ownerUsername').limit(10).lean();
       socket.emit('chars_search_results', chars.map(c => ({
           _id: c._id, name: c.name, avatar: c.avatar, color: c.color,
           role: c.role, ownerId: c.ownerId, ownerUsername: c.ownerUsername
@@ -1940,8 +2383,14 @@ module.exports = function initSocketHandlers(deps) {
   });
 
   // Boost bourse via publication pub (Feed / Presse)
-  socket.on('pub_boost_stock', async ({ stockId }) => {
+  socket.on('pub_boost_stock', async (payload) => {
+      const stockId = asId(payload?.stockId);
       if(!stockId) return;
+      // Reserve aux utilisateurs connectes, avec un delai minimal par socket (anti-spam de hausse)
+      if(!(await getSocketUser(socket))) return;
+      const nowTs = Date.now();
+      if(socket.data.lastPubBoostAt && nowTs - socket.data.lastPubBoostAt < 2000) return;
+      socket.data.lastPubBoostAt = nowTs;
       const stock = await Stock.findById(stockId).catch(() => null);
       if(!stock) return;
       const oldPubVal = stock.currentValue;
@@ -2010,10 +2459,12 @@ module.exports = function initSocketHandlers(deps) {
       const user = username ? await User.findOne({ username }) : null;
       if(!user || !user.isAdmin) return;
       const char = await Character.findById(charId);
-      if(!char || !Array.isArray(char.companies) || companyIndex < 0 || companyIndex >= char.companies.length) {
+      const safeCompanyIndex = asIndex(companyIndex);
+      if(!char || !Array.isArray(char.companies) || safeCompanyIndex < 0 || safeCompanyIndex >= char.companies.length) {
           socket.emit('admin_action_result', { success: false, error: 'Entreprise introuvable.' });
           return;
       }
+      companyIndex = safeCompanyIndex;
       const nextCompany = {
           name: (company?.name || '').trim(),
           logo: company?.logo || '',
@@ -2061,6 +2512,7 @@ module.exports = function initSocketHandlers(deps) {
           socket.emit('admin_action_result', { success: false, error: 'Personnage introuvable.' });
           return;
       }
+      companyIndex = asIndex(companyIndex);
       if(!Array.isArray(fromChar.companies) || companyIndex < 0 || companyIndex >= fromChar.companies.length) {
           socket.emit('admin_action_result', { success: false, error: 'Entreprise introuvable.' });
           return;
@@ -2171,33 +2623,17 @@ module.exports = function initSocketHandlers(deps) {
       const username = onlineUsers[socket.id];
       const user = username ? await User.findOne({ username }) : null;
       if(!user || !user.isAdmin) return;
-      const users = await User.find({}, 'username isAdmin createdAt secretCode').sort({ username: 1 });
-      const chars = await Character.find({ ownerId: { $in: users.map(u => u.secretCode) } }).select('name role ownerId avatar color');
-      const charsByOwner = new Map();
-      chars.forEach(char => {
-          const key = char.ownerId || '';
-          if(!charsByOwner.has(key)) charsByOwner.set(key, []);
-          charsByOwner.get(key).push({
-              _id: String(char._id),
-              name: char.name,
-              role: char.role || '',
-              avatar: char.avatar || '',
-              color: char.color || ''
-          });
-      });
-      socket.emit('admin_users_data', users.map(u => ({
-          _id: String(u._id),
-          username: u.username,
-          isAdmin: !!u.isAdmin,
-          createdAt: u.createdAt,
-          characters: charsByOwner.get(u.secretCode) || []
-      })));
+      socket.emit('admin_users_data', await buildAdminUsersPayload());
   });
 
-  socket.on('admin_set_admin', async ({ targetUsername, targetUserId, value, makeAdmin }) => {
+  socket.on('admin_set_admin', async (payload) => {
       const username = onlineUsers[socket.id];
       const user = username ? await User.findOne({ username }) : null;
       if(!user || !user.isAdmin) return;
+      const { value, makeAdmin } = isPlainObject(payload) ? payload : {};
+      const targetUserId = asId(payload?.targetUserId);
+      const targetUsername = asString(payload?.targetUsername);
+      if(!targetUserId && !targetUsername) return;
       const target = targetUserId
           ? await User.findById(targetUserId)
           : await User.findOne({ username: targetUsername });
@@ -2212,8 +2648,8 @@ module.exports = function initSocketHandlers(deps) {
       target.isAdmin = typeof makeAdmin === 'boolean' ? makeAdmin : !!value;
       await target.save();
       socket.emit('admin_action_result', { success: true });
-      const users = await User.find({}, 'username isAdmin createdAt').sort({ username: 1 });
-      socket.emit('admin_users_data', users);
+      // Meme forme que admin_get_users (_id en chaine + characters) : evite de perdre la liste des persos cote admin
+      socket.emit('admin_users_data', await buildAdminUsersPayload());
       await logAdminAction({
           actorUser: user,
           actionType: target.isAdmin ? 'admin_granted' : 'admin_revoked',
@@ -2225,10 +2661,13 @@ module.exports = function initSocketHandlers(deps) {
       });
   });
 
-  socket.on('admin_delete_user', async ({ targetUsername, targetUserId }) => {
+  socket.on('admin_delete_user', async (payload) => {
       const username = onlineUsers[socket.id];
       const user = username ? await User.findOne({ username }) : null;
       if(!user || !user.isAdmin) return;
+      const targetUserId = asId(payload?.targetUserId);
+      const targetUsername = asString(payload?.targetUsername);
+      if(!targetUserId && !targetUsername) return;
       const target = targetUserId
           ? await User.findById(targetUserId)
           : await User.findOne({ username: targetUsername });
@@ -2240,12 +2679,16 @@ module.exports = function initSocketHandlers(deps) {
           socket.emit('admin_action_result', { success: false, error: 'Impossible de supprimer votre propre compte.' });
           return;
       }
-      // Remove user's characters
+      // Remove user's characters (et leurs actions en bourse devenues orphelines)
+      const removedChars = await Character.find({ ownerId: target.secretCode }).select('_id').lean();
       await Character.deleteMany({ ownerId: target.secretCode });
       await User.deleteOne({ _id: target._id });
+      if(removedChars.length) {
+          const removedStocks = await Stock.deleteMany({ charId: { $in: removedChars.map(char => String(char._id)) } });
+          if(removedStocks.deletedCount) io.emit('stocks_updated', await getEnrichedStocks());
+      }
       socket.emit('admin_action_result', { success: true, msg: `Utilisateur "${target.username}" supprimÃ©.` });
-      const users = await User.find({}, 'username isAdmin createdAt').sort({ username: 1 });
-      socket.emit('admin_users_data', users);
+      socket.emit('admin_users_data', await buildAdminUsersPayload());
       await logAdminAction({
           actorUser: user,
           actionType: 'user_deleted',

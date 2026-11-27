@@ -7,4 +7,6 @@ const AlertSchema = new mongoose.Schema({
     timestamp: { type: Date, default: Date.now }
 });
 
+AlertSchema.index({ active: 1, timestamp: -1 });
+
 module.exports = mongoose.model('Alert', AlertSchema);

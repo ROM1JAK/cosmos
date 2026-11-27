@@ -28,6 +28,7 @@ const PostSchema = new mongoose.Schema({
     likeCountDisplay: { type: String, default: '' },
     comments: [{ id: String, authorCharId: String, authorName: String, authorAvatar: String, content: String, mediaUrl: String, mediaType: String, ownerId: String, date: String }],
     date: String, timestamp: { type: Date, default: Date.now },
+    edited: { type: Boolean, default: false },
     isAnonymous: { type: Boolean, default: false },
     isBreakingNews: { type: Boolean, default: false },
     isArticle: { type: Boolean, default: false },
@@ -51,5 +52,11 @@ const PostSchema = new mongoose.Schema({
     },
     poll: { question: String, options: [{ text: String, voters: [String] }] }
 });
+
+// Index : flux, presse, direct et profils trient tous par timestamp
+PostSchema.index({ timestamp: -1 });
+PostSchema.index({ isArticle: 1, isHeadline: -1, timestamp: -1 });
+PostSchema.index({ isLiveNews: 1, timestamp: -1 });
+PostSchema.index({ authorCharId: 1, timestamp: -1 });
 
 module.exports = mongoose.model('Post', PostSchema);

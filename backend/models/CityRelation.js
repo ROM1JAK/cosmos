@@ -64,4 +64,6 @@ const CityRelationSchema = new mongoose.Schema({
 // Unicité bidirectionnelle (A↔B = B↔A)
 CityRelationSchema.index({ cityA: 1, cityB: 1 }, { unique: true });
 
+CityRelationSchema.index({ allianceGroupKey: 1 });
+
 module.exports = mongoose.model('CityRelation', CityRelationSchema);

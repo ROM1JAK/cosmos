@@ -8,4 +8,7 @@ const NotificationSchema = new mongoose.Schema({
     timestamp: { type: Date, default: Date.now }
 });
 
+NotificationSchema.index({ targetOwnerId: 1, timestamp: -1 });
+NotificationSchema.index({ targetOwnerId: 1, isRead: 1 });
+
 module.exports = mongoose.model('Notification', NotificationSchema);

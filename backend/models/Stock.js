@@ -15,4 +15,7 @@ const StockSchema = new mongoose.Schema({
     updatedAt:    { type: Date, default: Date.now }
 });
 
+StockSchema.index({ charId: 1, companyName: 1 });
+StockSchema.index({ companyName: 1 });
+
 module.exports = mongoose.model('Stock', StockSchema);

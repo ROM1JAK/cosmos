@@ -17,4 +17,7 @@ const MessageArchiveSchema = new mongoose.Schema({
 MessageArchiveSchema.index({ timestamp: -1 });
 MessageArchiveSchema.index({ roomId: 1, timestamp: -1 });
 
+MessageArchiveSchema.index({ isCharDm: 1, senderCharId: 1, timestamp: -1 });
+MessageArchiveSchema.index({ isCharDm: 1, targetCharId: 1, timestamp: -1 });
+
 module.exports = mongoose.model('MessageArchive', MessageArchiveSchema);

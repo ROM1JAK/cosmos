@@ -13,4 +13,10 @@ const CharacterSchema = new mongoose.Schema({
     politicalRole: { type: String, default: '' }
 });
 
+// Index : requetes frequentes par proprietaire, nom (profil, mentions) et pseudo en ligne
+CharacterSchema.index({ ownerId: 1 });
+CharacterSchema.index({ name: 1, _id: -1 });
+CharacterSchema.index({ ownerUsername: 1 });
+CharacterSchema.index({ partyName: 1 });
+
 module.exports = mongoose.model('Character', CharacterSchema);

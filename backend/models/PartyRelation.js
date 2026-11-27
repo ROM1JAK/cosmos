@@ -69,4 +69,6 @@ const PartyRelationSchema = new mongoose.Schema({
 
 PartyRelationSchema.index({ 'partyA.key': 1, 'partyB.key': 1 }, { unique: true });
 
+PartyRelationSchema.index({ allianceGroupKey: 1 });
+
 module.exports = mongoose.model('PartyRelation', PartyRelationSchema);

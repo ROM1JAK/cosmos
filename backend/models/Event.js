@@ -5,4 +5,7 @@ const EventSchema = new mongoose.Schema({
     timestamp: { type: Date, default: Date.now }
 });
 
+EventSchema.index({ timestamp: -1 });
+EventSchema.index({ date: 1, heure: 1 });
+
 module.exports = mongoose.model('Event', EventSchema);
