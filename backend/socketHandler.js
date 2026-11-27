@@ -1,4 +1,5 @@
 const { safeEqual } = require('./identity');
+const secretCodeRotation = require('./secretCodeRotation');
 
 module.exports = function initSocketHandlers(deps) {
   const {
@@ -53,6 +54,64 @@ module.exports = function initSocketHandlers(deps) {
     getOwnerRoom
   } = deps;
 
+    // Diffusion de la diplomatie : partagee entre toutes les connexions
+    const DIPLOMACY_BROADCAST_DELAY_MS = 400;
+    const diplomacyBroadcast = { timer: null, lastJson: null, build: null };
+    function scheduleDiplomacyBroadcast(buildPayload) {
+        diplomacyBroadcast.build = buildPayload;
+        if(diplomacyBroadcast.timer) return;
+        diplomacyBroadcast.timer = setTimeout(async () => {
+            diplomacyBroadcast.timer = null;
+            try {
+                const payload = await diplomacyBroadcast.build();
+                const json = JSON.stringify(payload);
+                if(json === diplomacyBroadcast.lastJson) return;
+                diplomacyBroadcast.lastJson = json;
+                io.emit('city_relations_data', payload);
+            } catch (error) {
+                console.error('[diplomacy] diffusion impossible:', error && error.message);
+            }
+        }, DIPLOMACY_BROADCAST_DELAY_MS);
+        if(diplomacyBroadcast.timer.unref) diplomacyBroadcast.timer.unref();
+    }
+
+    // Plafonds des listes envoyees en un bloc (meme forme de payload : tableau)
+    const EVENTS_MAX = 500;
+    const WIKI_PAGES_MAX = 1000;
+    const MAP_MARKERS_MAX = 2000;
+    const MAP_OVERLAYS_MAX = 1000;
+    // Les EVENTS_MAX plus recents, renvoyes dans l'ordre chronologique attendu (date, heure)
+    async function getEventsPayload() {
+        const events = await Event.find().sort({ timestamp: -1 }).limit(EVENTS_MAX).lean();
+        const key = ev => `${ev.date || ''}\u0000${ev.heure || ''}`;
+        return events.sort((a, b) => (key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0));
+    }
+
+    // Seaux a jetons par socket : capacity = rafale autorisee, perSecond = recharge continue
+    const SOCKET_RATE_LIMITS = {
+        message_rp: { capacity: 12, perSecond: 2 },
+        send_dm: { capacity: 10, perSecond: 1.5 },
+        send_char_dm: { capacity: 10, perSecond: 1.5 },
+        create_post: { capacity: 6, perSecond: 0.2 },
+        post_comment: { capacity: 8, perSecond: 0.5 },
+        like_post: { capacity: 20, perSecond: 3 },
+        ombra_message: { capacity: 10, perSecond: 1 }
+    };
+    function consumeRateToken(buckets, eventName, limit) {
+        const now = Date.now();
+        let bucket = buckets[eventName];
+        if(!bucket) bucket = buckets[eventName] = { tokens: limit.capacity, updatedAt: now };
+        bucket.tokens = Math.min(limit.capacity, bucket.tokens + ((now - bucket.updatedAt) / 1000) * limit.perSecond);
+        bucket.updatedAt = now;
+        if(bucket.tokens < 1) return false;
+        bucket.tokens -= 1;
+        return true;
+    }
+
+    // Modeles portant une reference au code proprietaire (changement de code secret)
+    const rotationModels = { User, Character, Post, Message, MessageArchive, Notification, OmbraMessage, Room, AdminLog };
+    const secretCodeChangesInProgress = new Set();
+
     // ---------- Helpers de validation / autorisation ----------
     const OBJECT_ID_PATTERN = /^[a-f0-9]{24}$/i;
     const PROFILE_POSTS_MAX = 500;
@@ -82,6 +141,19 @@ module.exports = function initSocketHandlers(deps) {
 
     function escapeRegex(value) {
         return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    }
+
+    // Limites de longueur du contenu utilisateur (tronque + avertit le client via 'content_error')
+    const CONTENT_LIMITS = { message: 4000, mediaUrl: 2048, post: 20000, article: 60000, comment: 4000, name: 60, label: 120, bio: 10000, replyQuote: 500 };
+    function limitText(socket, value, max, label) {
+        const str = asString(value);
+        if(str.length <= max) return str;
+        if(socket && label) socket.emit('content_error', `${label} trop long : tronqué à ${max} caractères.`);
+        return str.slice(0, max);
+    }
+    function limitMessageContent(socket, content, type) {
+        const isMedia = type && type !== 'text';
+        return limitText(socket, content, isMedia ? CONTENT_LIMITS.mediaUrl : CONTENT_LIMITS.message, isMedia ? 'Lien média' : 'Message');
     }
 
     function pickFields(source, fields) {
@@ -341,7 +413,11 @@ module.exports = function initSocketHandlers(deps) {
   // Enveloppe tous les handlers : une exception (sync ou async) dans un handler est journalisee
   // au lieu de produire une promesse rejetee non geree (crash du process sous Node >= 15).
   const rawSocketOn = socket.on.bind(socket);
+  const rateBuckets = {};
   socket.on = (eventName, handler) => rawSocketOn(eventName, (...args) => {
+      // Limitation de debit par socket (seau a jetons) : au-dela, l'evenement est ignore silencieusement
+      const limit = SOCKET_RATE_LIMITS[eventName];
+      if(limit && !consumeRateToken(rateBuckets, eventName, limit)) return;
       try {
           const result = handler(...args);
           if(result && typeof result.catch === 'function') {
@@ -361,6 +437,11 @@ module.exports = function initSocketHandlers(deps) {
       }
       if (user.isNew || user.isModified()) await user.save();
       identity.remember(user);
+      // Changement de code interrompu (crash / coupure Mongo) : on termine la migration des donnees
+      if (user.pendingCodeMigration && user.pendingCodeMigration.from) {
+          try { await secretCodeRotation.finishPendingMigration(rotationModels, identity, user); }
+          catch (error) { console.error('[secret-code] reprise a la connexion impossible:', error && error.message); }
+      }
       await Character.updateMany({ ownerId: user.secretCode, ownerUsername: { $ne: user.username } }, { ownerUsername: user.username });
       onlineUsers[socket.id] = user.username;
       socket.data.userId = String(user._id);
@@ -480,6 +561,105 @@ module.exports = function initSocketHandlers(deps) {
       } catch (e) { socket.emit('username_change_error', "Erreur."); }
   });
 
+  // Changement du code secret (les codes ont fuite publiquement par le passe : rotation necessaire).
+  // Ordre et reprise sur echec : voir backend/secretCodeRotation.js.
+  socket.on('change_secret_code', async (payload, ack) => {
+      const reply = (result) => {
+          socket.emit('secret_code_change_result', result);
+          if(typeof ack === 'function') ack(result);
+      };
+      try {
+          const actor = await getSocketUser(socket);
+          if(!actor) return reply({ success: false, error: 'Connexion requise.' });
+          if(isAuthLocked(socket)) return reply({ success: false, error: 'Trop de tentatives, réessayez dans une minute.' });
+          if(secretCodeChangesInProgress.has(String(actor._id))) return reply({ success: false, error: 'Changement déjà en cours.' });
+          const currentCode = asString(payload?.currentCode);
+          const newCode = typeof payload?.newCode === 'string' ? payload.newCode : null;
+          if(!currentCode || currentCode.length > 200 || !safeEqual(actor.secretCode || '', currentCode)) {
+              recordAuthFailure(socket);
+              return reply({ success: false, error: 'Code actuel incorrect.' });
+          }
+          const invalid = secretCodeRotation.validateNewCode(newCode);
+          if(invalid) return reply({ success: false, error: invalid });
+          if(safeEqual(newCode, currentCode)) return reply({ success: false, error: "Le nouveau code doit être différent de l'ancien." });
+          if(safeEqual(newCode, ADMIN_CODE)) return reply({ success: false, error: 'Ce code est réservé, choisissez-en un autre.' });
+          // Code deja utilise (par un compte, par une migration en cours, ou par des donnees orphelines)
+          const [takenByUser, takenByPending, takenByChar] = await Promise.all([
+              User.findOne({ secretCode: newCode, _id: { $ne: actor._id } }).select('_id').lean(),
+              User.findOne({ 'pendingCodeMigration.from': newCode }).select('_id').lean(),
+              Character.findOne({ ownerId: newCode }).select('_id').lean()
+          ]);
+          if(takenByUser || takenByPending || takenByChar) return reply({ success: false, error: 'Code déjà pris, choisissez-en un autre.' });
+
+          const userId = String(actor._id);
+          secretCodeChangesInProgress.add(userId);
+          try {
+              // Migration precedente non terminee : on la termine d'abord (sinon ses references seraient perdues)
+              if(actor.pendingCodeMigration && actor.pendingCodeMigration.from) {
+                  await secretCodeRotation.finishPendingMigration(rotationModels, identity, actor);
+              }
+              // 1. User d'abord, atomiquement et seulement si le code n'a pas change entre-temps.
+              //    Tous les jetons de session sont revoques dans la meme operation.
+              const pending = { from: currentCode, to: newCode, startedAt: new Date() };
+              const updateResult = await User.updateOne(
+                  { _id: actor._id, secretCode: currentCode },
+                  { $set: { secretCode: newCode, pendingCodeMigration: pending, sessionTokens: [] } }
+              );
+              const matched = updateResult && (updateResult.matchedCount ?? updateResult.n);
+              if(matched === 0) return reply({ success: false, error: 'Le code a été modifié entre-temps, réessayez.' });
+              // Cache d'identite : nouveau code + alias temporaire de l'ancien (emissions toujours correctes)
+              identity.remember({ _id: actor._id, secretCode: newCode, pendingCodeMigration: pending });
+
+              // Session : la socket courante passe dans la room du nouveau code ; les AUTRES sessions du
+              // compte sont fermees (une personne connue de l'ancien code pourrait y etre connectee).
+              const oldRoom = getOwnerRoom(currentCode);
+              const newRoom = getOwnerRoom(newCode);
+              socket.leave(oldRoom);
+              socket.join(newRoom);
+              socket.data.ownerRoom = newRoom;
+              const sessionToken = await identity.issueSessionToken(actor);
+              let revokedSessions = 0;
+              Object.entries(onlineUsers).forEach(([socketId, name]) => {
+                  if(socketId === socket.id || name !== actor.username) return;
+                  const other = io.sockets && io.sockets.sockets ? io.sockets.sockets.get(socketId) : null;
+                  delete onlineUsers[socketId];
+                  revokedSessions++;
+                  if(other) {
+                      other.leave(oldRoom);
+                      other.leave(newRoom);
+                      other.data.ownerRoom = null;
+                      other.data.userId = null;
+                      other.emit('session_revoked', { reason: 'secret_code_changed' });
+                  }
+              });
+              if(revokedSessions) broadcastUserList();
+
+              // 2. Reecriture des references dans toutes les collections, 3. suppression du marqueur.
+              let partial = false;
+              try {
+                  await secretCodeRotation.finishPendingMigration(rotationModels, identity, { _id: actor._id, secretCode: newCode, pendingCodeMigration: pending });
+              } catch (error) {
+                  partial = true;
+                  console.error('[secret-code] migration partielle (reprise a la prochaine connexion):', error && error.message);
+              }
+              reply({
+                  success: true,
+                  sessionToken,
+                  revokedSessions,
+                  partial,
+                  message: partial
+                      ? 'Code changé. La mise à jour de vos données se terminera automatiquement à votre prochaine connexion.'
+                      : 'Code secret changé. Vos autres appareils ont été déconnectés.'
+              });
+          } finally {
+              secretCodeChangesInProgress.delete(userId);
+          }
+      } catch (e) {
+          console.error('[change_secret_code]', e);
+          reply({ success: false, error: 'Erreur serveur.' });
+      }
+  });
+
   socket.on('disconnect', () => { delete onlineUsers[socket.id]; broadcastUserList(); });
 
   socket.on('request_initial_data', async () => {
@@ -557,6 +737,11 @@ module.exports = function initSocketHandlers(deps) {
     const charData = pickFields(data, CHARACTER_CREATE_FIELDS);
     if(charData.companies !== undefined && !Array.isArray(charData.companies)) delete charData.companies;
     if(charData.capital !== undefined) charData.capital = Number(charData.capital) || 0;
+    charData.name = asString(charData.name).trim();
+    if(!charData.name) return socket.emit('content_error', 'Nom de personnage requis.');
+    if(charData.name.length > CONTENT_LIMITS.name) return socket.emit('content_error', `Nom de personnage trop long (${CONTENT_LIMITS.name} caractères max).`);
+    ['role', 'partyName', 'partyFounder', 'partyCreationDate', 'partyMotto', 'politicalRole'].forEach(field => { if(charData[field] !== undefined && charData[field] !== null) charData[field] = limitText(null, charData[field], CONTENT_LIMITS.label); });
+    ['description', 'partyDescription'].forEach(field => { if(charData[field] !== undefined && charData[field] !== null) charData[field] = limitText(socket, charData[field], CONTENT_LIMITS.bio, 'Description'); });
     charData.ownerId = ownerId;
     const owner = ownerId === actor.secretCode ? actor : await User.findOne({ secretCode: ownerId }).select('username').lean();
     if (owner) charData.ownerUsername = owner.username;
@@ -575,6 +760,14 @@ module.exports = function initSocketHandlers(deps) {
       // Autorisation : seul le proprietaire (ou un admin) peut modifier le personnage
       if(!canManage(actor, existingChar.ownerId)) return;
       data.originalName = asString(data.originalName);
+      if(data.newName !== undefined) {
+          data.newName = asString(data.newName).trim();
+          if(!data.newName) return socket.emit('content_error', 'Nom de personnage requis.');
+          // Un nom existant plus long (ancienne donnee) reste accepte tel quel s'il n'est pas modifie
+          if(data.newName.length > CONTENT_LIMITS.name && data.newName !== existingChar.name) return socket.emit('content_error', `Nom de personnage trop long (${CONTENT_LIMITS.name} caractères max).`);
+      }
+      ['newRole', 'partyName', 'partyFounder', 'partyCreationDate', 'partyMotto'].forEach(field => { if(typeof data[field] === 'string') data[field] = limitText(null, data[field], CONTENT_LIMITS.label); });
+      ['newDescription', 'partyDescription'].forEach(field => { if(typeof data[field] === 'string') data[field] = limitText(socket, data[field], CONTENT_LIMITS.bio, 'Description'); });
       const effectiveOwnerId = existingChar.ownerId || actor.secretCode;
       const previousCompanies = Array.isArray(existingChar.companies)
           ? existingChar.companies.map(company => (company?.toObject ? company.toObject() : { ...company }))
@@ -667,7 +860,7 @@ module.exports = function initSocketHandlers(deps) {
   // [NOUVEAU] Joueur modifie sa propre bio
   socket.on('update_char_bio', async (payload) => {
       const charId = asId(payload?.charId);
-      const bio = asString(payload?.bio);
+      const bio = limitText(socket, payload?.bio, CONTENT_LIMITS.bio, 'Biographie');
       if(!charId) return;
       const actor = await resolveActor(socket, payload?.ownerId);
       if(!actor) return;
@@ -854,7 +1047,7 @@ module.exports = function initSocketHandlers(deps) {
   socket.on('send_char_dm', async (data) => {
       // data: { senderCharId, senderCharName, senderAvatar, senderColor, senderRole, targetCharId, targetCharName, targetOwnerId, ownerId, content, date }
       if(!isPlainObject(data)) return;
-      const content = asString(data.content);
+      const content = limitText(socket, data.content, CONTENT_LIMITS.message, 'Message');
       const senderCharId = asId(data.senderCharId);
       const targetCharId = asId(data.targetCharId);
       if(!content || !senderCharId || !targetCharId) return;
@@ -874,8 +1067,8 @@ module.exports = function initSocketHandlers(deps) {
       const roomId = getCharDmRoomId(senderCharId, targetCharId);
       const msg = new Message({
           content, type: 'text',
-          senderName: asString(data.senderCharName), senderColor: asString(data.senderColor), senderAvatar: asString(data.senderAvatar), senderRole: asString(data.senderRole),
-          ownerId: data.ownerId, targetName: asString(data.targetCharName), targetOwnerId: data.targetOwnerId,
+          senderName: limitText(null, data.senderCharName, CONTENT_LIMITS.label), senderColor: limitText(null, data.senderColor, 64), senderAvatar: asString(data.senderAvatar), senderRole: limitText(null, data.senderRole, CONTENT_LIMITS.label),
+          ownerId: data.ownerId, targetName: limitText(null, data.targetCharName, CONTENT_LIMITS.label), targetOwnerId: data.targetOwnerId,
           roomId, isCharDm: true, senderCharId, targetCharId,
           date: asString(data.date), timestamp: new Date()
       });
@@ -1070,7 +1263,7 @@ module.exports = function initSocketHandlers(deps) {
       if(!isPlainObject(roomData)) return;
       const actor = await resolveActor(socket, roomData.creatorId);
       if(!actor) return;
-      const name = asString(roomData.name).trim().slice(0, 100);
+      const name = asString(roomData.name).trim().slice(0, CONTENT_LIMITS.name);
       if(!name) return;
       const allowedCharacters = Array.isArray(roomData.allowedCharacters) ? roomData.allowedCharacters.map(asString).filter(Boolean) : [];
       await new Room({ name, creatorId: actor.secretCode, allowedCharacters }).save();
@@ -1164,7 +1357,7 @@ module.exports = function initSocketHandlers(deps) {
       if(!isPlainObject(data)) return;
       const sender = asString(data.sender);
       const target = asString(data.target);
-      const content = asString(data.content);
+      const content = limitMessageContent(socket, data.content, asString(data.type) || 'text');
       if(!sender || !target || !content) return;
       // Anti-usurpation : l'expediteur doit etre l'utilisateur connecte sur cette socket
       const sessionUser = await getSocketUser(socket);
@@ -1174,7 +1367,7 @@ module.exports = function initSocketHandlers(deps) {
           sessionUser.username === sender ? sessionUser : User.findOne({ username: sender }).select('secretCode').lean(),
           User.findOne({ username: target }).select('secretCode').lean()
       ]);
-      const newMessage = new Message({ content, type: asString(data.type) || 'text', senderName: sender, ownerId: senderUser ? senderUser.secretCode : null, targetName: target, targetOwnerId: targetUser ? targetUser.secretCode : null, roomId: 'dm', date: asString(data.date) });
+      const newMessage = new Message({ content, type: asString(data.type) || 'text', senderName: sender, ownerId: senderUser ? senderUser.secretCode : null, targetName: target, targetOwnerId: targetUser ? targetUser.secretCode : null, roomId: 'dm', date: limitText(null, data.date, 40) });
       const savedMsg = await newMessage.save();
             const payload = { _id: savedMsg._id, sender: savedMsg.senderName, target: savedMsg.targetName, content: savedMsg.content, type: savedMsg.type, date: savedMsg.date, timestamp: savedMsg.timestamp };
       const targetSockets = Object.keys(onlineUsers).filter(id => onlineUsers[id] === data.target);
@@ -1196,10 +1389,12 @@ module.exports = function initSocketHandlers(deps) {
     msgData.roomId = roomId;
     if (!(await canAccessRoom(actor, roomId))) return socket.emit('room_access_denied', roomId);
     msgData.ownerId = resolveOwnerCode(actor, rawMsgData.ownerId);
-    if (msgData.targetName !== undefined) msgData.targetName = asString(msgData.targetName);
-    if (msgData.senderName !== undefined) msgData.senderName = asString(msgData.senderName);
-    if (msgData.content !== undefined) msgData.content = asString(msgData.content);
+    if (msgData.targetName !== undefined) msgData.targetName = limitText(null, msgData.targetName, CONTENT_LIMITS.label);
+    if (msgData.senderName !== undefined) msgData.senderName = limitText(null, msgData.senderName, CONTENT_LIMITS.label);
+    ['senderRole', 'partyName', 'type', 'date', 'senderColor'].forEach(field => { if (msgData[field] !== undefined && msgData[field] !== null) msgData[field] = limitText(null, msgData[field], CONTENT_LIMITS.label); });
+    if (msgData.content !== undefined) msgData.content = limitMessageContent(socket, msgData.content, msgData.type || 'text');
     if (!isPlainObject(msgData.replyTo)) delete msgData.replyTo;
+    else msgData.replyTo = { id: asString(msgData.replyTo.id).slice(0, 64), author: limitText(null, msgData.replyTo.author, CONTENT_LIMITS.label), content: limitText(null, msgData.replyTo.content, CONTENT_LIMITS.replyQuote) };
     if (msgData.senderName === "Narrateur" && !actor.isAdmin) return;
     if (msgData.targetName) { const targetChar = await Character.findOne({ name: msgData.targetName }).sort({_id: -1}).select('ownerId').lean(); if (targetChar) msgData.targetOwnerId = targetChar.ownerId; }
     const savedMsg = await new Message(msgData).save();
@@ -1240,7 +1435,7 @@ module.exports = function initSocketHandlers(deps) {
   });
   socket.on('edit_message', async (data) => {
       if (!isPlainObject(data)) return;
-      const newContent = asString(data.newContent);
+      const newContent = limitText(socket, data.newContent, CONTENT_LIMITS.message, 'Message');
       if (!newContent) return;
       const msg = await getManageableMessage(socket, data.id);
       if (!msg) return;
@@ -1267,12 +1462,14 @@ module.exports = function initSocketHandlers(deps) {
       if(actor.isAdmin && rawPostData.likeCountDisplay !== undefined) postData.likeCountDisplay = asString(rawPostData.likeCountDisplay);
       postData.authorCharId = asString(postData.authorCharId);
       postData.repostPostId = asString(postData.repostPostId);
-      if(postData.content !== undefined) postData.content = asString(postData.content);
+      if(postData.content !== undefined) postData.content = limitText(socket, postData.content, postData.isArticle ? CONTENT_LIMITS.article : CONTENT_LIMITS.post, postData.isArticle ? 'Article' : 'Publication');
+      ['authorName', 'authorRole', 'partyName', 'journalName', 'linkedCompanyName', 'date'].forEach(field => { if(postData[field] !== undefined && postData[field] !== null) postData[field] = limitText(null, postData[field], CONTENT_LIMITS.label); });
+      if(postData.mediaUrl !== undefined && postData.mediaUrl !== null) postData.mediaUrl = limitText(socket, postData.mediaUrl, CONTENT_LIMITS.mediaUrl, 'Lien média');
       if(postData.articleTheme !== undefined && !isPlainObject(postData.articleTheme)) delete postData.articleTheme;
       if(isPlainObject(postData.poll) && Array.isArray(postData.poll.options)) {
           postData.poll = {
-              question: asString(postData.poll.question),
-              options: postData.poll.options.slice(0, 20).map(option => ({ text: asString(option?.text), voters: [] }))
+              question: limitText(null, postData.poll.question, 300),
+              options: postData.poll.options.slice(0, 20).map(option => ({ text: limitText(null, option?.text, 200), voters: [] }))
           };
       } else {
           postData.poll = null;
@@ -1403,7 +1600,7 @@ module.exports = function initSocketHandlers(deps) {
       if(!post) return;
       const actor = await getSocketUser(socket);
       if(!actor || (post.ownerId !== actor.secretCode && !actor.isAdmin)) return;
-      post.content = payload.content;
+      post.content = limitText(socket, payload.content, post.isArticle ? CONTENT_LIMITS.article : CONTENT_LIMITS.post, post.isArticle ? 'Article' : 'Publication');
       if(isPlainObject(payload.articleTheme)) {
           const currentTheme = post.articleTheme?.toObject ? post.articleTheme.toObject() : { ...(post.articleTheme || {}) };
           post.articleTheme = {
@@ -1451,6 +1648,9 @@ module.exports = function initSocketHandlers(deps) {
       if(!actor) return;
       const comment = pickFields(payload.comment, COMMENT_FIELDS);
       COMMENT_FIELDS.forEach(field => { if(comment[field] !== undefined && comment[field] !== null) comment[field] = asString(comment[field]); });
+      if(comment.content !== undefined) comment.content = limitText(socket, comment.content, CONTENT_LIMITS.comment, 'Commentaire');
+      if(comment.authorName !== undefined) comment.authorName = limitText(null, comment.authorName, CONTENT_LIMITS.label);
+      if(comment.mediaUrl !== undefined) comment.mediaUrl = limitText(null, comment.mediaUrl, CONTENT_LIMITS.mediaUrl);
       if(comment.authorCharId && !actor.isAdmin && !(await getOwnedCharacter(actor, comment.authorCharId))) return;
       comment.ownerId = resolveOwnerCode(actor, payload.comment.ownerId);
       comment.id = new mongoose.Types.ObjectId().toString();
@@ -1596,15 +1796,14 @@ module.exports = function initSocketHandlers(deps) {
 
   // ACTUALITÃ‰S
   socket.on('request_events', async () => {
-      const events = await Event.find().sort({ date: 1, heure: 1 });
-      socket.emit('events_data', events);
+      socket.emit('events_data', await getEventsPayload());
   });
   socket.on('create_event', async (data) => {
       const user = await getSocketUser(socket);
       if(!user || !user.isAdmin) return;
       const ev = new Event(data);
       await ev.save();
-      io.emit('events_data', await Event.find().sort({ date: 1, heure: 1 }));
+      io.emit('events_data', await getEventsPayload());
       await logAdminAction({
           actorUser: user,
           actionType: 'event_created',
@@ -1624,7 +1823,7 @@ module.exports = function initSocketHandlers(deps) {
       if(!user || !user.isAdmin) return;
       const event = await Event.findById(id);
       await Event.findByIdAndDelete(id);
-      io.emit('events_data', await Event.find().sort({ date: 1, heure: 1 }));
+      io.emit('events_data', await getEventsPayload());
       await broadcastWorldTimeline();
     await broadcastCosmosTension();
       if(event) {
@@ -1650,8 +1849,8 @@ module.exports = function initSocketHandlers(deps) {
   socket.on('ombra_leave', () => { socket.leave('ombra'); });
   socket.on('ombra_message', async (payload) => {
       const alias = asString(payload?.alias);
-      const content = asString(payload?.content);
-      const date = asString(payload?.date);
+      const content = limitText(socket, payload?.content, CONTENT_LIMITS.message, 'Message');
+      const date = limitText(null, payload?.date, 40);
       if(!alias || !content) return;
       const actor = await getSocketUser(socket);
       // Alias impose par le serveur pour un compte connecte (pas d'usurpation d'alias)
@@ -1859,8 +2058,14 @@ module.exports = function initSocketHandlers(deps) {
           .sort((left, right) => new Date(right.updatedAt || 0) - new Date(left.updatedAt || 0));
   }
 
+  // Diffusion globale (target === io) : regroupee (debounce) et seulement si le contenu a change.
+  // Une socket qui demande explicitement les donnees les recoit toujours immediatement.
   async function emitDiplomacyRelations(target) {
-      target.emit('city_relations_data', await getDiplomacyRelationsPayload());
+      if(target !== io) {
+          target.emit('city_relations_data', await getDiplomacyRelationsPayload());
+          return;
+      }
+      scheduleDiplomacyBroadcast(getDiplomacyRelationsPayload);
   }
 
     async function saveCityRelationPair(idA, idB, payload, relationId = null) {
@@ -2260,12 +2465,14 @@ module.exports = function initSocketHandlers(deps) {
       const markers = await MapMarker.find()
           .populate('cityId', 'name flag archipel')
           .populate('postId', '_id content isBreakingNews createdAt journalName')
-          .sort({ updatedAt: -1, createdAt: -1 });
+          .sort({ updatedAt: -1, createdAt: -1 })
+          .limit(MAP_MARKERS_MAX)
+          .lean();
       target.emit('map_markers_data', markers);
   }
 
   async function emitMapOverlays(target) {
-      const overlays = await MapOverlay.find().sort({ updatedAt: -1, createdAt: -1 });
+      const overlays = await MapOverlay.find().sort({ updatedAt: -1, createdAt: -1 }).limit(MAP_OVERLAYS_MAX).lean();
       target.emit('map_overlays_data', overlays);
   }
 
@@ -2721,7 +2928,7 @@ module.exports = function initSocketHandlers(deps) {
   // ========== [FIN BOURSE SOCKET] ==========
   // ========== [WIKI] SOCKET EVENTS ==========
   socket.on('request_wiki_pages', async () => {
-      const pages = await WikiPage.find().sort({ category: 1, createdAt: -1 });
+      const pages = await WikiPage.find().sort({ category: 1, createdAt: -1 }).limit(WIKI_PAGES_MAX).lean();
       socket.emit('wiki_pages_data', pages);
   });
 
@@ -2731,7 +2938,7 @@ module.exports = function initSocketHandlers(deps) {
       if(!user || !user.isAdmin) return;
       const page = new WikiPage({ title, category: category || 'histoire', content, coverImage: coverImage || null, authorName: authorName || user.username });
       await page.save();
-      const pages = await WikiPage.find().sort({ category: 1, createdAt: -1 });
+      const pages = await WikiPage.find().sort({ category: 1, createdAt: -1 }).limit(WIKI_PAGES_MAX).lean();
       io.emit('wiki_pages_data', pages);
   });
 
@@ -2745,7 +2952,7 @@ module.exports = function initSocketHandlers(deps) {
       if(content !== undefined) update.content = content;
       if(coverImage !== undefined) update.coverImage = coverImage;
       await WikiPage.findByIdAndUpdate(pageId, update);
-      const pages = await WikiPage.find().sort({ category: 1, createdAt: -1 });
+      const pages = await WikiPage.find().sort({ category: 1, createdAt: -1 }).limit(WIKI_PAGES_MAX).lean();
       io.emit('wiki_pages_data', pages);
   });
 
@@ -2754,7 +2961,7 @@ module.exports = function initSocketHandlers(deps) {
       const user = username ? await User.findOne({ username }) : null;
       if(!user || !user.isAdmin) return;
       await WikiPage.findByIdAndDelete(pageId);
-      const pages = await WikiPage.find().sort({ category: 1, createdAt: -1 });
+      const pages = await WikiPage.find().sort({ category: 1, createdAt: -1 }).limit(WIKI_PAGES_MAX).lean();
       io.emit('wiki_pages_data', pages);
   });
   // ========== [FIN WIKI SOCKET] ==========

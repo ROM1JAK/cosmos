@@ -20,7 +20,11 @@ let unreadRooms = new Set();
 let unreadDms = new Set(); 
 let dmContacts = []; 
 let firstUnreadMap = {}; 
-let currentView = 'accueil'; 
+let currentView = 'accueil';
+// Vues dont les données ont changé hors écran : rendu différé au prochain switchView()
+let diplomacyViewDirty = false;
+let bourseViewDirty = false;
+let adminOverviewDirty = false; 
 let notificationsEnabled = true; 
 let currentSelectedChar = null; 
 let mediaRecorder;
@@ -899,7 +903,7 @@ function switchView(view) {
     if(view === 'chat')    { switchView('reseau'); switchReseauTab('chat', false); return; }
     if(view === 'feed')    { switchView('reseau'); switchReseauTab('flux', false); return; }
     if(view === 'char-mp') { switchView('reseau'); switchReseauTab('mp', false); return; }
-    if(view === 'admin') { if(IS_ADMIN) { loadAdminData(); switchAdminTab(currentAdminTab); } }
+    if(view === 'admin') { if(IS_ADMIN) { if(adminOverviewDirty) buildAdminConsoleOverview(); loadAdminData(); switchAdminTab(currentAdminTab); } }
     if(view === 'presse') { loadPresse(); }
     if(view === 'actualites') {
         loadActualites(); updateActuAdminForm();
@@ -908,8 +912,8 @@ function switchView(view) {
         const actuBtn = document.getElementById('btn-view-actualites');
         if(actuBtn) actuBtn.classList.remove('nav-notify');
     }
-    if(view === 'cites') { loadCities(); loadCityRelations(); loadPoliticalParties(); }
-    if(view === 'bourse') { loadBourse(); updateBourseAdminUI(); syncBourseRankingState(); syncBourseFilterUI(); restorePersistentScroll('bourse-scroll'); }
+    if(view === 'cites') { if(diplomacyViewDirty) { diplomacyViewDirty = false; populateDiploFilters(); renderDiplomacy(); } loadCities(); loadCityRelations(); loadPoliticalParties(); }
+    if(view === 'bourse') { if(bourseViewDirty) renderBourseViewFromData(stocksData); loadBourse(); updateBourseAdminUI(); syncBourseRankingState(); syncBourseFilterUI(); restorePersistentScroll('bourse-scroll'); }
     if(view === 'wiki') { loadWiki(); }
     if(view === 'accueil') { renderAccueil(); socket.emit('request_feed'); socket.emit('request_events'); socket.emit('request_presse'); socket.emit('request_world_timeline'); if(!stocksData.length) socket.emit('request_stocks'); }
     if(view === 'mes-persos') { renderMesPersos(); }
@@ -1434,6 +1438,7 @@ socket.on('room_access_denied', (roomId) => {
 });
 // Elevation admin explicite (remplace l'ancien "se connecter avec le code admin sur n'importe quel compte")
 function renderAdminElevationControls() {
+    renderSecretCodeChangeControls();
     const modal = document.getElementById('user-settings-modal');
     if(!modal) return;
     let block = document.getElementById('admin-elevation-block');
@@ -1461,6 +1466,127 @@ function renderAdminElevationControls() {
     if(anchor && anchor.parentNode) anchor.parentNode.insertBefore(block, anchor);
     else modal.querySelector('.modal-box')?.appendChild(block);
 }
+// ---------- Changement du code secret ----------
+// Bloc créé en JS dans la modale Profil (remplace l'ancien champ « code secret » en lecture seule,
+// le code n'étant plus jamais renvoyé par le serveur).
+function renderSecretCodeChangeControls() {
+    const modal = document.getElementById('user-settings-modal');
+    if(!modal) return;
+    let block = document.getElementById('secret-code-change-block');
+    if(!PLAYER_ID) { if(block) block.remove(); return; }
+    const legacyInput = document.getElementById('settingsCodeInput');
+    const legacyWrapper = legacyInput ? legacyInput.closest('.password-wrapper') : null;
+    if(legacyWrapper) legacyWrapper.style.display = 'none';
+    if(block) return;
+    block = document.createElement('details');
+    block.id = 'secret-code-change-block';
+    block.style.margin = '0 0 10px';
+    block.style.textAlign = 'left';
+    const summary = document.createElement('summary');
+    summary.className = 'btn-secondary full-width';
+    summary.style.cursor = 'pointer';
+    summary.style.listStyle = 'none';
+    summary.style.textAlign = 'center';
+    summary.innerHTML = '<i class="fa-solid fa-key"></i> Changer mon code secret';
+    block.appendChild(summary);
+    const makeInput = (id, placeholder, autocomplete) => {
+        const input = document.createElement('input');
+        input.type = 'password';
+        input.id = id;
+        input.className = 'modal-input';
+        input.placeholder = placeholder;
+        input.autocomplete = autocomplete;
+        input.maxLength = 64;
+        input.style.marginTop = '8px';
+        input.addEventListener('keydown', (e) => { if(e.key === 'Enter') submitSecretCodeChange(); });
+        return input;
+    };
+    block.appendChild(makeInput('secretCodeCurrentInput', 'Code actuel', 'current-password'));
+    block.appendChild(makeInput('secretCodeNewInput', 'Nouveau code (4 à 64 caractères)', 'new-password'));
+    block.appendChild(makeInput('secretCodeConfirmInput', 'Confirmer le nouveau code', 'new-password'));
+    const hint = document.createElement('p');
+    hint.style.cssText = 'font-size:0.75rem; color:var(--text-muted); margin:6px 0;';
+    hint.textContent = 'Vos autres appareils seront déconnectés.';
+    block.appendChild(hint);
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.id = 'secretCodeSubmitBtn';
+    btn.className = 'btn-primary full-width';
+    btn.textContent = 'Valider le nouveau code';
+    btn.addEventListener('click', submitSecretCodeChange);
+    block.appendChild(btn);
+    const anchor = legacyWrapper || document.getElementById('settings-msg');
+    if(anchor && anchor.parentNode) anchor.parentNode.insertBefore(block, legacyWrapper ? legacyWrapper.nextSibling : anchor);
+    else modal.querySelector('.modal-box')?.appendChild(block);
+}
+let secretCodeChangePending = false;
+function setSettingsMessage(text, isError = false) {
+    const msgEl = document.getElementById('settings-msg');
+    if(!msgEl) return;
+    msgEl.textContent = text || '';
+    msgEl.style.color = isError ? 'var(--danger, #ed4245)' : '#23a559';
+}
+function submitSecretCodeChange() {
+    if(secretCodeChangePending) return;
+    const currentEl = document.getElementById('secretCodeCurrentInput');
+    const newEl = document.getElementById('secretCodeNewInput');
+    const confirmEl = document.getElementById('secretCodeConfirmInput');
+    const currentCode = currentEl ? currentEl.value : '';
+    const newCode = newEl ? newEl.value : '';
+    const confirmCode = confirmEl ? confirmEl.value : '';
+    if(!currentCode || !newCode) return setSettingsMessage('Renseignez le code actuel et le nouveau code.', true);
+    if(newCode !== newCode.trim()) return setSettingsMessage('Le code ne doit pas commencer ni finir par un espace.', true);
+    if(newCode.length < 4 || newCode.length > 64) return setSettingsMessage('Le nouveau code doit contenir entre 4 et 64 caractères.', true);
+    if(newCode !== confirmCode) return setSettingsMessage('La confirmation ne correspond pas.', true);
+    if(newCode === currentCode) return setSettingsMessage("Le nouveau code doit être différent de l'ancien.", true);
+    secretCodeChangePending = true;
+    const btn = document.getElementById('secretCodeSubmitBtn');
+    if(btn) btn.disabled = true;
+    setSettingsMessage('Changement en cours...');
+    socket.emit('change_secret_code', { currentCode, newCode });
+    // Filet : pas de réponse (coupure réseau) -> on réactive le bouton
+    clearTimeout(submitSecretCodeChange._timer);
+    submitSecretCodeChange._timer = setTimeout(() => {
+        if(!secretCodeChangePending) return;
+        secretCodeChangePending = false;
+        if(btn) btn.disabled = false;
+        setSettingsMessage('Pas de réponse du serveur, réessayez.', true);
+    }, 20000);
+}
+socket.on('secret_code_change_result', (result) => {
+    secretCodeChangePending = false;
+    clearTimeout(submitSecretCodeChange._timer);
+    const btn = document.getElementById('secretCodeSubmitBtn');
+    if(btn) btn.disabled = false;
+    if(!result || !result.success) {
+        setSettingsMessage((result && result.error) || 'Changement refusé.', true);
+        return;
+    }
+    // Nouveau jeton de connexion automatique (tous les anciens ont été révoqués côté serveur)
+    try {
+        if(result.sessionToken) localStorage.setItem('rp_token', result.sessionToken);
+        localStorage.removeItem('rp_code');
+    } catch (_error) { /* stockage indisponible */ }
+    ['secretCodeCurrentInput', 'secretCodeNewInput', 'secretCodeConfirmInput'].forEach(id => { const el = document.getElementById(id); if(el) el.value = ''; });
+    const block = document.getElementById('secret-code-change-block');
+    if(block) block.open = false;
+    setSettingsMessage(result.message || 'Code secret changé.');
+    if(typeof showToast === 'function') showToast(result.message || 'Code secret changé.', 4000);
+});
+// Session fermée par le serveur (code secret changé depuis un autre appareil)
+socket.on('session_revoked', () => {
+    try {
+        ['rp_token', 'rp_code', 'last_tab_user_id'].forEach(key => localStorage.removeItem(key));
+    } catch (_error) { /* stockage indisponible */ }
+    alert('Votre code secret a été changé depuis un autre appareil : reconnectez-vous avec le nouveau code.');
+    location.reload();
+});
+// Contenu trop long (tronqué par le serveur) ou refusé
+socket.on('content_error', (msg) => {
+    if(!msg) return;
+    if(typeof showToast === 'function') showToast(String(msg), 4000);
+    else alert(String(msg));
+});
 function requestAdminElevation() {
     const input = document.getElementById('adminElevationCodeInput');
     const code = input ? input.value.trim() : '';
@@ -1593,6 +1719,33 @@ function updateChatLoadMoreButton() {
     btn.classList.toggle('hidden', !chatHistoryState.hasMore);
     btn.textContent = chatHistoryState.mode === 'dm' ? 'Charger plus de messages privés' : 'Charger plus de messages';
 }
+// Plafond mémoire des messages chargés (salon / MP / MP perso) : au-delà de MAX + SLACK, on ne garde que
+// les MAX plus récents ; les plus anciens restent accessibles via la pagination ("Charger plus").
+const CHAT_MESSAGES_MAX = 300;
+const CHAT_MESSAGES_TRIM_SLACK = 50;
+// state = { msgs | (tableau courant), page, hasMore } ; retourne true si la liste a été réduite
+function trimMessageList(state) {
+    if(!state || !Array.isArray(state.msgs) || state.msgs.length <= CHAT_MESSAGES_MAX + CHAT_MESSAGES_TRIM_SLACK) return false;
+    state.msgs = state.msgs.slice(-CHAT_MESSAGES_MAX);
+    // Les pages sont comptées depuis le plus récent : la prochaine page à charger suit les MAX gardés
+    state.page = Math.max(0, Math.ceil(CHAT_MESSAGES_MAX / CHAT_PAGE_SIZE) - 1);
+    state.hasMore = true;
+    return true;
+}
+function trimCurrentChatMessagesIfNeeded() {
+    if(currentChatMessages.length <= CHAT_MESSAGES_MAX + CHAT_MESSAGES_TRIM_SLACK) return false;
+    // L'utilisateur lit l'historique plus haut : on ne retire rien sous ses yeux (réessayé au prochain message)
+    const container = document.getElementById('messages');
+    if(container && container.scrollHeight - container.scrollTop - container.clientHeight > 400) return false;
+    const state = { msgs: currentChatMessages, page: chatHistoryState.page, hasMore: chatHistoryState.hasMore };
+    if(!trimMessageList(state)) return false;
+    currentChatMessages = state.msgs;
+    chatHistoryState.page = state.page;
+    chatHistoryState.hasMore = state.hasMore;
+    renderCurrentChatMessages('bottom');
+    updateChatLoadMoreButton();
+    return true;
+}
 function renderCurrentChatMessages(scrollMode = 'bottom') {
     const container = document.getElementById('messages');
     if(!container) return;
@@ -1676,12 +1829,23 @@ socket.on('receive_dm', (msg) => {
         chatHistoryState.total = Math.max(Number(chatHistoryState.total) || 0, currentChatMessages.length + (existingIndex >= 0 ? 0 : 1));
         if (existingIndex >= 0) {
             currentChatMessages[existingIndex] = msg;
-            renderCurrentChatMessages('bottom');
+            // Remplacement ciblé (les MP utilisateur ne sont jamais groupés) au lieu d'un rendu complet
+            const previousEl = document.getElementById(`msg-${msg._id}`);
+            const container = document.getElementById('messages');
+            if (previousEl && container) {
+                displayMessage(msg, true);
+                const freshEl = container.lastElementChild;
+                if (freshEl && freshEl !== previousEl) previousEl.replaceWith(freshEl);
+            } else {
+                renderCurrentChatMessages('bottom');
+            }
         } else {
             // Ajout incrémental : évite de reconstruire tout l'historique à chaque DM.
             currentChatMessages.push(msg);
-            displayMessage(msg, true);
-            scrollToBottom(true);
+            if (!trimCurrentChatMessagesIfNeeded()) {
+                displayMessage(msg, true);
+                scrollToBottom(true);
+            }
         }
     } 
     else { unreadDms.add(other); updateDmListUI(); }
@@ -2787,42 +2951,47 @@ function groupCharMessages(messages, myCharId) {
     });
     return groups;
 }
+function buildCharMessageLine(item) {
+    const line = document.createElement('div');
+    line.className = 'cmp-block-line';
+    line.innerHTML = `
+                <div class="cmp-block-line-text">${formatText(item.content || '')}</div>
+                <span class="cmp-block-time">${escapeHtml(item.date || '')}</span>`;
+    return line;
+}
+function buildCharMessageBlock(group) {
+    const block = document.createElement('div');
+    block.className = `cmp-block ${group.isSelf ? 'cmp-block-self' : 'cmp-block-other'}`;
+    block.innerHTML = group.isSelf
+        ? `
+                <div class="cmp-block-body" style="--sender-color:${escapeHtml(safeCss(group.senderColor, 'var(--accent)'))};">
+                    <div class="cmp-block-head">${escapeHtml(group.senderName)}</div>
+                    <div class="cmp-block-stack"></div>
+                </div>
+                <img src="${escapeHtml(group.senderAvatar)}" class="cmp-block-avatar" title="${escapeHtml(group.senderName)}" onerror="this.style.opacity=0">`
+        : `
+                <img src="${escapeHtml(group.senderAvatar)}" class="cmp-block-avatar" title="${escapeHtml(group.senderName)}" onerror="this.style.opacity=0">
+                <div class="cmp-block-body" style="--sender-color:${escapeHtml(safeCss(group.senderColor, 'var(--accent)'))};">
+                    <div class="cmp-block-head">${escapeHtml(group.senderName)}</div>
+                    <div class="cmp-block-stack"></div>
+                </div>`;
+    const stack = block.querySelector('.cmp-block-stack');
+    const bubble = document.createElement('div');
+    bubble.className = 'cmp-block-text';
+    group.items.forEach(item => bubble.appendChild(buildCharMessageLine(item)));
+    stack.appendChild(bubble);
+    // Id du dernier message du bloc : permet l'ajout incrémental (appendGroupedCharMessage)
+    const lastItem = group.items[group.items.length - 1];
+    block.dataset.lastMsgId = String((lastItem && lastItem._id) || '');
+    return block;
+}
 function renderGroupedCharMessages(containerId, messages, myCharId, scrollMode = 'bottom') {
     const container = document.getElementById(containerId);
     if(!container) return;
     const previousHeight = container.scrollHeight;
     const previousTop = container.scrollTop;
     const fragment = document.createDocumentFragment();
-    groupCharMessages(messages, myCharId).forEach(group => {
-        const block = document.createElement('div');
-        block.className = `cmp-block ${group.isSelf ? 'cmp-block-self' : 'cmp-block-other'}`;
-        block.innerHTML = group.isSelf
-            ? `
-                <div class="cmp-block-body" style="--sender-color:${escapeHtml(safeCss(group.senderColor, 'var(--accent)'))};">
-                    <div class="cmp-block-head">${escapeHtml(group.senderName)}</div>
-                    <div class="cmp-block-stack"></div>
-                </div>
-                <img src="${escapeHtml(group.senderAvatar)}" class="cmp-block-avatar" title="${escapeHtml(group.senderName)}" onerror="this.style.opacity=0">`
-            : `
-                <img src="${escapeHtml(group.senderAvatar)}" class="cmp-block-avatar" title="${escapeHtml(group.senderName)}" onerror="this.style.opacity=0">
-                <div class="cmp-block-body" style="--sender-color:${escapeHtml(safeCss(group.senderColor, 'var(--accent)'))};">
-                    <div class="cmp-block-head">${escapeHtml(group.senderName)}</div>
-                    <div class="cmp-block-stack"></div>
-                </div>`;
-        const stack = block.querySelector('.cmp-block-stack');
-        const bubble = document.createElement('div');
-        bubble.className = 'cmp-block-text';
-        group.items.forEach(item => {
-            const line = document.createElement('div');
-            line.className = 'cmp-block-line';
-            line.innerHTML = `
-                <div class="cmp-block-line-text">${formatText(item.content || '')}</div>
-                <span class="cmp-block-time">${escapeHtml(item.date || '')}</span>`;
-            bubble.appendChild(line);
-        });
-        stack.appendChild(bubble);
-        fragment.appendChild(block);
-    });
+    groupCharMessages(messages, myCharId).forEach(group => fragment.appendChild(buildCharMessageBlock(group)));
     container.innerHTML = '';
     container.appendChild(fragment);
     if(scrollMode === 'preserve') {
@@ -2832,6 +3001,29 @@ function renderGroupedCharMessages(containerId, messages, myCharId, scrollMode =
     } else {
         container.scrollTop = container.scrollHeight;
     }
+}
+// Ajout incrémental du DERNIER message de `messages` (au lieu de tout reconstruire) :
+// rattaché au dernier bloc si les règles de groupCharMessages() le permettent, sinon nouveau bloc.
+// Retourne false si le DOM n'est pas synchronisé (l'appelant fait alors un rendu complet).
+function appendGroupedCharMessage(containerId, messages, myCharId) {
+    const container = document.getElementById(containerId);
+    if(!container || !Array.isArray(messages) || messages.length < 2) return false;
+    const msg = messages[messages.length - 1];
+    const prev = messages[messages.length - 2];
+    const lastBlock = container.lastElementChild;
+    if(!lastBlock || !lastBlock.classList.contains('cmp-block') || lastBlock.dataset.lastMsgId !== String(prev._id || '')) return false;
+    // Même règle que le rendu complet : le groupe courant se termine par `prev`
+    const groups = groupCharMessages([prev, msg], myCharId);
+    if(groups.length === 1) {
+        const bubble = lastBlock.querySelector('.cmp-block-text');
+        if(!bubble) return false;
+        bubble.appendChild(buildCharMessageLine(msg));
+        lastBlock.dataset.lastMsgId = String(msg._id || '');
+    } else {
+        container.appendChild(buildCharMessageBlock(groups[1]));
+    }
+    container.scrollTop = container.scrollHeight;
+    return true;
 }
 function updateCharMpLoadMoreButton(key) {
     const conv = key ? getCharMpConversation(key) : null;
@@ -2856,7 +3048,8 @@ function requestCharMpHistoryPage(key, page) {
 function renderCharMpThread(key, scrollMode = 'bottom') {
     const conv = getCharMpConversation(key);
     if(!conv) return;
-    renderGroupedCharMessages('char-mp-messages', conv.msgs || [], conv.myChar._id, scrollMode);
+    if(scrollMode === 'append' && appendGroupedCharMessage('char-mp-messages', conv.msgs || [], conv.myChar._id)) return;
+    renderGroupedCharMessages('char-mp-messages', conv.msgs || [], conv.myChar._id, scrollMode === 'append' ? 'bottom' : scrollMode);
     updateCharMpLoadMoreButton(key);
 }
 function renderCharDmModalMessages(scrollMode = 'bottom') {
@@ -2868,7 +3061,8 @@ function renderCharDmModalMessages(scrollMode = 'bottom') {
         updateCharDmModalLoadMoreButton(null);
         return;
     }
-    renderGroupedCharMessages('char-dm-messages', conv.msgs || [], conv.myChar._id, scrollMode);
+    if(scrollMode === 'append' && appendGroupedCharMessage('char-dm-messages', conv.msgs || [], conv.myChar._id)) return;
+    renderGroupedCharMessages('char-dm-messages', conv.msgs || [], conv.myChar._id, scrollMode === 'append' ? 'bottom' : scrollMode);
     updateCharDmModalLoadMoreButton(key);
 }
 function loadMyCharConvos() {
@@ -3229,8 +3423,11 @@ socket.on('receive_char_dm', (msg) => {
     conv.total = Math.max(Number(conv.total) || 0, conv.msgs.length);
     conv.lastContent = msg.content || '';
     conv.lastDate = msg.timestamp || null;
+    // Plafond mémoire : au-delà, on ne garde que les plus récents (les anciens se rechargent via "Charger plus")
+    const trimmed = trimMessageList(conv);
+    const renderMode = (alreadyExists || trimmed) ? 'bottom' : 'append';
     if(isCharMpTabActive() && charMpCurrentKey === key && !charMpArchiveInView) {
-        renderCharMpThread(key, 'bottom');
+        renderCharMpThread(key, renderMode);
     }
     const isOnMp = isCharMpTabActive();
     if(!isOnMp && String(msg.ownerId || '') !== String(PLAYER_ID || '')) {
@@ -3240,7 +3437,7 @@ socket.on('receive_char_dm', (msg) => {
     updateDestinationBadges();
     const modal = document.getElementById('char-dm-modal');
     if(charDmTarget && String(charDmTarget._id) === String(otherCharId) && modal && !modal.classList.contains('hidden')) {
-        renderCharDmModalMessages();
+        renderCharDmModalMessages(renderMode);
     }
     if(notificationsEnabled && msg.ownerId !== PLAYER_ID) notifSound.play().catch(() => {});
 });
@@ -3437,8 +3634,12 @@ socket.on('message_rp', (msg) => {
     if (msg.ownerId !== PLAYER_ID && notificationsEnabled) notifSound.play().catch(e => {});
     if(String(msg.roomId) === String(currentRoomId) && !currentDmTarget) {
         currentChatMessages.push(msg);
-        displayMessage(msg);
-        scrollToBottom();
+        // Ajout incrémental (displayMessage regroupe avec le message précédent si possible) ;
+        // rendu complet seulement quand le plafond mémoire est atteint.
+        if(!trimCurrentChatMessagesIfNeeded()) {
+            displayMessage(msg);
+            scrollToBottom();
+        }
     } 
     else { unreadRooms.add(String(msg.roomId)); if (!firstUnreadMap[msg.roomId]) firstUnreadMap[msg.roomId] = msg._id; updateRoomListUI(); }
     updateDestinationBadges();
@@ -6413,8 +6614,14 @@ socket.on('political_parties_data', (parties) => {
 
 socket.on('city_relations_data', (relations) => {
     cityRelationsData = Array.isArray(relations) ? relations : [];
-    populateDiploFilters();
-    renderDiplomacy();
+    // Diffusé à tous : rendu de la diplomatie seulement si la vue Cités est affichée (sinon au switchView)
+    if(currentView === 'cites') {
+        diplomacyViewDirty = false;
+        populateDiploFilters();
+        renderDiplomacy();
+    } else {
+        diplomacyViewDirty = true;
+    }
     if(IS_ADMIN) {
         const btn = document.getElementById('diplo-admin-btn');
         if(btn) btn.classList.remove('hidden');
@@ -6435,19 +6642,20 @@ function switchCitesTab(tab) {
 
 function getDiploEntitiesForScope(scope) {
     if(scope === 'party') {
-        return politicalPartiesData.map(party => ({
+        return (Array.isArray(politicalPartiesData) ? politicalPartiesData : []).filter(Boolean).map(party => ({
             scope: 'party',
             key: String(party.key),
             id: `party:${party.key}`,
-            name: party.name,
+            name: String(party.name || party.key || 'Parti sans nom'),
             logo: party.logo || ''
         }));
     }
-    return citiesData.map(city => ({
+    return (Array.isArray(citiesData) ? citiesData : []).filter(Boolean).map(city => ({
         scope: 'city',
         key: String(city._id),
         id: `city:${city._id}`,
-        name: city.name,
+        // Une cité sans nom faisait planter les tris localeCompare (populateDiploFilters)
+        name: String(city.name || 'Cité sans nom'),
         logo: city.flag || ''
     }));
 }
@@ -6479,6 +6687,11 @@ function getDiploRelationEntities(relation) {
         }));
 }
 
+// Tri par nom tolérant (cité/parti sans nom, entité manquante)
+function compareByDiploName(left, right) {
+    return String(left?.name || '').localeCompare(String(right?.name || ''), 'fr');
+}
+
 function populateDiploFilters() {
     const scopeSel = document.getElementById('diplo-filter-scope');
     const entitySel = document.getElementById('diplo-filter-entity');
@@ -6490,7 +6703,7 @@ function populateDiploFilters() {
     const entities = scopeOptions.flatMap(scope => getDiploEntitiesForScope(scope));
         
     entitySel.innerHTML = '<option value="">Toutes les entités</option>';
-    entities.sort((left, right) => left.name.localeCompare(right.name, 'fr')).forEach(entity => {
+    entities.sort(compareByDiploName).forEach(entity => {
         const opt = document.createElement('option');
         opt.value = entity.id;
         opt.textContent = `${entity.name} · ${DIPLO_SCOPE_META[entity.scope]?.label || entity.scope}`;
@@ -6510,7 +6723,7 @@ function populateDiploModalSelects() {
     if(!sel) return;
 
     const previousValues = new Set(Array.from(sel.selectedOptions).map(opt => String(opt.value)));
-    const entities = getDiploEntitiesForScope(scope).sort((left, right) => left.name.localeCompare(right.name, 'fr'));
+    const entities = getDiploEntitiesForScope(scope).sort(compareByDiploName);
 
     sel.innerHTML = '';
     entities.forEach(entity => {
@@ -6545,7 +6758,7 @@ function populateDiploModalSelects() {
         const previousTarget = targetSel.value || '';
         const targetLabel = document.getElementById('diploAllianceTargetLabel');
         const targetEntities = [...getDiploEntitiesForScope('city'), ...getDiploEntitiesForScope('party')]
-            .sort((left, right) => left.name.localeCompare(right.name, 'fr'));
+            .sort(compareByDiploName);
         if(targetLabel) targetLabel.textContent = 'Entité cible';
         targetSel.innerHTML = '<option value="">Choisir une cité ou un parti</option>';
         targetEntities.forEach(entity => {
@@ -6581,7 +6794,7 @@ function getAllianceCatalog(scope = 'city') {
         const bucket = buckets.get(bucketKey);
         const entityMap = new Map(bucket.entities.map(entity => [entity.id, entity]));
         getDiploRelationEntities(relation).forEach(entity => entityMap.set(entity.id, entity));
-        bucket.entities = [...entityMap.values()].sort((left, right) => left.name.localeCompare(right.name, 'fr'));
+        bucket.entities = [...entityMap.values()].sort(compareByDiploName);
         if(!bucket.allianceGroupName && relation.allianceGroupName) bucket.allianceGroupName = relation.allianceGroupName;
         bucket.status = relation.status || bucket.status;
     });
@@ -6683,7 +6896,7 @@ function getCollectiveConflictTargetsForAlliance(memberKeys, statusFilter = '') 
         .sort((left, right) => {
             const leftTier = DIPLO_STATUS_META[left.status]?.tier ?? 99;
             const rightTier = DIPLO_STATUS_META[right.status]?.tier ?? 99;
-            return rightTier - leftTier || left.entity.name.localeCompare(right.entity.name, 'fr');
+            return rightTier - leftTier || compareByDiploName(left.entity, right.entity);
         });
 }
 
@@ -6719,7 +6932,7 @@ function updateDiploCollectiveConflictUI(prefill = null) {
     const memberSet = new Set(memberKeys.map(key => String(key)));
     const targetEntities = getDiploEntitiesForScope('city')
         .filter(entity => !memberSet.has(String(entity.key)))
-        .sort((left, right) => left.name.localeCompare(right.name, 'fr'));
+        .sort(compareByDiploName);
 
     targetSelect.innerHTML = '';
     targetEntities.forEach(entity => {
@@ -6781,7 +6994,7 @@ function groupDiplomacyRelations(relations) {
         bucket.forEach(relation => {
             getDiploRelationEntities(relation).forEach(entity => entityMap.set(entity.id, entity));
         });
-        const entities = [...entityMap.values()].sort((left, right) => left.name.localeCompare(right.name, 'fr'));
+        const entities = [...entityMap.values()].sort(compareByDiploName);
         if(entities.length < 3) {
             grouped.push(...bucket);
             return;
@@ -7392,40 +7605,42 @@ function formatStockValue(v) {
     return v.toLocaleString('fr-FR', {maximumFractionDigits:2});
 }
 
-socket.on('stocks_data', (stocks) => {
-    if(!Array.isArray(stocks)) stocks = [];
-    stocksData = stocks;
+// Rendu de la vue Bourse (lourd : grille, graphique, classement). Hors de la vue, on marque seulement
+// les données comme « sales » et le rendu est fait au prochain switchView('bourse').
+function renderBourseViewFromData(stocks) {
+    bourseViewDirty = false;
     renderStockTicker(stocks);
     renderStockGrid(stocks);
     renderBourseSummary(stocks);
     renderBourseCompChart(stocks);
     updateBourseCustomSelect(stocks);
-    updateBourseAdminUI();
-    populatePubStockSelects();
     renderBourseRanking(stocks);
-    buildAdminConsoleOverview();
-});
-socket.on('stocks_updated', (stocks) => {
-    if(!Array.isArray(stocks)) stocks = [];
-    stocksData = stocks;
-    renderStockTicker(stocks);
-    renderStockGrid(stocks);
-    renderBourseSummary(stocks);
-    renderBourseCompChart(stocks);
-    updateBourseCustomSelect(stocks);
+}
+function applyStocksPayload(stocks, { pulse = false } = {}) {
+    stocksData = Array.isArray(stocks) ? stocks : [];
     populatePubStockSelects();
-    renderBourseRanking(stocks);
-    buildAdminConsoleOverview();
-    const section = document.getElementById('bourse-ranking-section');
-    if(section) {
-        section.classList.remove('ranking-updated');
-        void section.offsetWidth;
-        section.classList.add('ranking-updated');
-        clearTimeout(boursePulseTimeout);
-        boursePulseTimeout = setTimeout(() => section.classList.remove('ranking-updated'), 650);
+    if(currentView === 'bourse') {
+        renderBourseViewFromData(stocksData);
+        if(pulse) {
+            const section = document.getElementById('bourse-ranking-section');
+            if(section) {
+                section.classList.remove('ranking-updated');
+                void section.offsetWidth;
+                section.classList.add('ranking-updated');
+                clearTimeout(boursePulseTimeout);
+                boursePulseTimeout = setTimeout(() => section.classList.remove('ranking-updated'), 650);
+            }
+        }
+    } else {
+        bourseViewDirty = true;
     }
-    if(currentView === 'admin') loadAdminCompanies();
+    if(currentView === 'admin') { buildAdminConsoleOverview(); if(pulse) loadAdminCompanies(); }
+}
+socket.on('stocks_data', (stocks) => {
+    updateBourseAdminUI();
+    applyStocksPayload(stocks);
 });
+socket.on('stocks_updated', (stocks) => applyStocksPayload(stocks, { pulse: true }));
 
 function renderStockTicker(stocks) {
     const ticker = document.getElementById('bourse-ticker');
@@ -8213,7 +8428,14 @@ function renderWikiMarkdown(md) {
     return html;
 }
 
+// Appelée par de nombreux événements (flux, bourse, logs...) : rendu seulement si la vue Admin est affichée,
+// sinon reporté au prochain switchView('admin').
 function buildAdminConsoleOverview() {
+    if(currentView !== 'admin') { adminOverviewDirty = true; return; }
+    adminOverviewDirty = false;
+    renderAdminConsoleOverviewNow();
+}
+function renderAdminConsoleOverviewNow() {
     const recentUsers = [...adminUsersCache]
         .sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0))
         .slice(0, 6);
@@ -8607,17 +8829,14 @@ function preventNativeSpaReloads() {
         }
     });
 
-    const observer = new MutationObserver((mutations) => {
-        mutations.forEach((mutation) => {
-            mutation.addedNodes.forEach((node) => {
-                if(!(node instanceof HTMLElement)) return;
-                if(node.matches('button:not([type])')) node.type = 'button';
-                normalizeSpaButtons(node);
-            });
-        });
-    });
-
-    observer.observe(document.body, { childList: true, subtree: true });
+    // Perf : l'ancien MutationObserver (subtree sur tout <body>) relançait un querySelectorAll à CHAQUE
+    // insertion DOM (chaque message, chaque rendu de flux...). Il est inutile : l'application ne contient
+    // aucun <form>, et l'écouteur 'submit' ci-dessus annule de toute façon toute soumission native.
+    // Filet de sécurité à coût quasi nul : un bouton sans type est corrigé au moment du clic, seulement s'il est dans un formulaire.
+    document.addEventListener('click', (event) => {
+        const button = event.target instanceof Element ? event.target.closest('button:not([type])') : null;
+        if(button && button.form) button.type = 'button';
+    }, true);
 }
 
 // app.js est injecté dynamiquement par ui.js : DOMContentLoaded est en général déjà passé,

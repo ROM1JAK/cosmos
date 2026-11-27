@@ -3,6 +3,7 @@ const path = require('path');
 const app = express();
 const http = require('http').createServer(app);
 const mongoose = require('mongoose');
+const { resumePendingMigrations } = require('./secretCodeRotation');
 
 const FRONTEND_URL = process.env.FRONTEND_URL;
 const allowedOrigins = [
@@ -23,7 +24,28 @@ const io = require('socket.io')(http, {
 	}
 });
 
-app.use(express.static(path.join(__dirname, '../frontend')));
+// En-tetes de securite (equivalent minimal de helmet, sans dependance).
+// X-Frame-Options SAMEORIGIN : les cartes (assets/maps/*.html) sont chargees en iframe depuis la meme origine.
+app.disable('x-powered-by');
+app.use((_req, res, next) => {
+	res.setHeader('X-Content-Type-Options', 'nosniff');
+	res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+	res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+	next();
+});
+
+// Cache statique : les fichiers ne sont pas versionnes (pas de hash dans les noms), donc JS/CSS
+// gardent un cache court revalide par ETag ; images plus longtemps ; index.html toujours revalide.
+const STATIC_LONG_CACHE = /\.(png|jpe?g|gif|webp|svg|ico|woff2?|ttf|mp3|mp4|webm)$/i;
+app.use(express.static(path.join(__dirname, '../frontend'), {
+	etag: true,
+	lastModified: true,
+	setHeaders(res, filePath) {
+		if (/\.html?$/i.test(filePath)) res.setHeader('Cache-Control', 'no-cache');
+		else if (STATIC_LONG_CACHE.test(filePath)) res.setHeader('Cache-Control', 'public, max-age=604800');
+		else res.setHeader('Cache-Control', 'public, max-age=3600');
+	}
+}));
 app.get('/health', (_req, res) => res.status(200).json({ ok: true }));
 app.get('/api/ping', (_req, res) => {
 	res.status(200).json({
@@ -1157,7 +1179,31 @@ initSocketHandlers({
 	getOwnerRoom
 });
 
+// Reprise des changements de code secret interrompus (voir secretCodeRotation.js)
+mongoose.connection.on('connected', () => {
+	resumePendingMigrations({ User, Character, Post, Message, MessageArchive, Notification, OmbraMessage, Room, AdminLog }, identity)
+		.catch(error => console.error('[secret-code] reprise au demarrage impossible:', error && error.message));
+});
+
 const PORT = process.env.PORT || 3000;
 http.listen(PORT, () => console.log(`Serveur lance sur http://localhost:${PORT}`));
+
+// Arret propre (SIGTERM envoye par Render/Docker au redeploiement, SIGINT en local)
+let shuttingDown = false;
+function gracefulShutdown(signal) {
+	if (shuttingDown) return;
+	shuttingDown = true;
+	console.log(`${signal} recu : arret propre...`);
+	const forceExit = setTimeout(() => { console.error('Arret force (delai depasse).'); process.exit(1); }, 10000);
+	if (forceExit.unref) forceExit.unref();
+	// io.close() deconnecte les clients et ferme aussi le serveur HTTP sous-jacent
+	io.close(() => {
+		mongoose.disconnect()
+			.catch(error => console.error('Erreur a la deconnexion MongoDB:', error && error.message))
+			.finally(() => { clearTimeout(forceExit); process.exit(0); });
+	});
+}
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 
 module.exports = { app, http, io, mongoose };

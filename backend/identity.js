@@ -22,7 +22,7 @@ const OWNER_ID_KEYS = new Set([
 ]);
 
 // Champs qui ne doivent jamais quitter le serveur
-const STRIPPED_KEYS = new Set(['secretCode', 'sessionTokens', 'tokenHash', 'code']);
+const STRIPPED_KEYS = new Set(['secretCode', 'sessionTokens', 'tokenHash', 'code', 'pendingCodeMigration', 'currentCode', 'newCode']);
 
 const MAX_DEPTH = 40;
 const REFRESH_INTERVAL_MS = 10 * 60 * 1000;
@@ -60,6 +60,8 @@ function isBinary(value) {
 function createIdentityService({ User }) {
 	const codeToId = new Map();
 	const idToCode = new Map();
+	// Ancien code -> id public, uniquement pendant un changement de code en cours (pendingCodeMigration)
+	const aliasToId = new Map();
 	let refreshPromise = null;
 	let lastMissRefresh = 0;
 
@@ -74,6 +76,14 @@ function createIdentityService({ User }) {
 		} else {
 			idToCode.set(id, null);
 		}
+		for (const [alias, aliasId] of aliasToId) {
+			if (aliasId === id) { aliasToId.delete(alias); if (codeToId.get(alias) === id && alias !== user.secretCode) codeToId.delete(alias); }
+		}
+		const pendingFrom = user.pendingCodeMigration && user.pendingCodeMigration.from;
+		if (typeof pendingFrom === 'string' && pendingFrom && pendingFrom !== user.secretCode) {
+			aliasToId.set(pendingFrom, id);
+			codeToId.set(pendingFrom, id);
+		}
 	}
 
 	function forget(user) {
@@ -82,15 +92,19 @@ function createIdentityService({ User }) {
 		const code = idToCode.get(id);
 		if (code) codeToId.delete(code);
 		idToCode.delete(id);
+		for (const [alias, aliasId] of aliasToId) {
+			if (aliasId === id) { aliasToId.delete(alias); if (codeToId.get(alias) === id) codeToId.delete(alias); }
+		}
 	}
 
 	async function refresh() {
 		if (refreshPromise) return refreshPromise;
 		refreshPromise = (async () => {
 			try {
-				const users = await User.find({}, '_id secretCode').lean();
+				const users = await User.find({}, '_id secretCode pendingCodeMigration').lean();
 				codeToId.clear();
 				idToCode.clear();
+				aliasToId.clear();
 				users.forEach(remember);
 			} catch (error) {
 				console.error('[identity] rafraichissement du cache impossible:', error && error.message);
@@ -124,7 +138,8 @@ function createIdentityService({ User }) {
 	function codeForPublicId(value) {
 		if (typeof value !== 'string' || !value) return null;
 		if (idToCode.has(value)) return idToCode.get(value) || null;
-		if (codeToId.has(value)) return value;
+		// Code (ou ancien code en cours de migration) -> code actuel du compte
+		if (codeToId.has(value)) return idToCode.get(codeToId.get(value)) || null;
 		return null;
 	}
 

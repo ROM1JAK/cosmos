@@ -12,7 +12,13 @@ const UserSchema = new mongoose.Schema({
     uiTheme: { type: String, default: 'default' },
     ombraAlias: { type: String, default: null },
     // Jetons de connexion automatique (seule l'empreinte SHA-256 est stockee, jamais le jeton)
-    sessionTokens: { type: [SessionTokenSchema], default: undefined }
+    sessionTokens: { type: [SessionTokenSchema], default: undefined },
+    // Changement de code secret en cours (voir secretCodeRotation.js) : ancien code -> nouveau.
+    // Jamais emis (cle retiree par le filtre d'identite).
+    pendingCodeMigration: {
+        type: new mongoose.Schema({ from: String, to: String, startedAt: Date }, { _id: false }),
+        default: undefined
+    }
 }, { timestamps: true });
 
 // Index : recherche par code secret (login, ownerId) a chaque requete socket
