@@ -1594,7 +1594,11 @@ function requestAdminElevation() {
     socket.emit('admin_elevate', { code });
     if(input) input.value = '';
 }
-socket.on('login_error', (msg) => { const el = document.getElementById('login-error-msg'); if(!el) return; el.textContent = msg; el.style.display = 'block'; });
+socket.on('login_error', (msg) => {
+    // Echec (formulaire ou ancien rp_code) : on reaffiche le formulaire de la page de connexion
+    if(!PLAYER_ID) openLoginModal();
+    const el = document.getElementById('login-error-msg'); if(!el) return; el.textContent = msg; el.style.display = 'block';
+});
 socket.on('post_error', (msg) => { if(msg) alert(msg); });
 socket.on('username_change_success', (newName) => { USERNAME = newName; localStorage.setItem('rp_username', newName); document.getElementById('player-id-display').textContent = `Compte : ${USERNAME}`; document.getElementById('settings-msg').textContent = "OK !"; });
 socket.on('username_change_error', (msg) => { document.getElementById('settings-msg').textContent = msg; });

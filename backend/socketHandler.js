@@ -193,7 +193,7 @@ module.exports = function initSocketHandlers(deps) {
         const roomId = asString(rawRoomId);
         if(!roomId) return false;
         // Rooms techniques reservees au serveur (notifications ciblees, Ombra)
-        if(roomId.startsWith('owner:') || roomId === 'ombra') return false;
+        if(roomId.startsWith('owner:') || roomId === 'ombra' || roomId === 'authenticated') return false;
         const safeId = asId(roomId);
         if(!safeId) return true;
         const room = await Room.findById(safeId).select('_id creatorId allowedCharacters').lean();
@@ -409,6 +409,7 @@ module.exports = function initSocketHandlers(deps) {
             io.emit('char_profile_data', charData);
     }
 
+  const AUTHENTICATED_ROOM = 'authenticated';
   io.on('connection', (socket) => {
   // Enveloppe tous les handlers : une exception (sync ou async) dans un handler est journalisee
   // au lieu de produire une promesse rejetee non geree (crash du process sous Node >= 15).
@@ -450,6 +451,8 @@ module.exports = function initSocketHandlers(deps) {
       if(socket.data.ownerRoom && socket.data.ownerRoom !== ownerRoom) socket.leave(socket.data.ownerRoom);
       socket.data.ownerRoom = ownerRoom;
       socket.join(ownerRoom);
+      // Room des sockets connectees : seules elles recoivent la liste des salons
+      socket.join(AUTHENTICATED_ROOM);
       socket.data.authFailures = null;
       broadcastUserList();
       const sessionToken = issueToken ? await identity.issueSessionToken(user) : undefined;
@@ -513,6 +516,8 @@ module.exports = function initSocketHandlers(deps) {
       }
       delete onlineUsers[socket.id];
       if(socket.data.ownerRoom) socket.leave(socket.data.ownerRoom);
+      socket.leave(AUTHENTICATED_ROOM);
+      for (const joined of Array.from(socket.rooms)) if (joined !== socket.id) socket.leave(joined);
       socket.data.ownerRoom = null;
       socket.data.userId = null;
       broadcastUserList();
@@ -665,7 +670,9 @@ module.exports = function initSocketHandlers(deps) {
   socket.on('request_initial_data', async () => {
       // Donnees personnelles : uniquement celles du compte connecte (l'argument client est ignore)
       const sessionUser = await getSocketUser(socket);
-      const userId = sessionUser ? sessionUser.secretCode : '';
+      // Pas connecte : rien (la page de connexion bloque l'acces aux salons et au contenu)
+      if(!sessionUser) return;
+      const userId = sessionUser.secretCode;
       // Requetes lancees en parallele, emissions conservees dans le meme ordre
       const [rooms, feed, timeline, liveNews, tension, activeAlert, myChars, notifs] = await Promise.all([
           Room.find(),
@@ -1267,7 +1274,7 @@ module.exports = function initSocketHandlers(deps) {
       if(!name) return;
       const allowedCharacters = Array.isArray(roomData.allowedCharacters) ? roomData.allowedCharacters.map(asString).filter(Boolean) : [];
       await new Room({ name, creatorId: actor.secretCode, allowedCharacters }).save();
-      io.emit('rooms_data', await Room.find());
+      io.to(AUTHENTICATED_ROOM).emit('rooms_data', await Room.find());
   });
   socket.on('delete_room', async (rawRoomId) => {
       const roomId = asId(rawRoomId);
@@ -1278,11 +1285,13 @@ module.exports = function initSocketHandlers(deps) {
       if (!room || !canManage(user, room.creatorId)) return;
       await Room.deleteOne({ _id: roomId });
       await Message.deleteMany({ roomId: roomId });
-      io.emit('rooms_data', await Room.find());
+      io.to(AUTHENTICATED_ROOM).emit('rooms_data', await Room.find());
       io.emit('force_room_exit', rawRoomId);
   });
   socket.on('join_room', async (roomId) => {
       if (typeof roomId !== 'string' || !roomId || roomId.length > 200) return;
+      // Connexion obligatoire pour rejoindre un salon
+      if (!socket.data.userId) return socket.emit('room_access_denied', roomId);
       // Salons prives : verification de allowedCharacters ; rooms techniques (owner:*, ombra) interdites
       if (!(await canAccessRoom(await getSocketUser(socket), roomId))) return socket.emit('room_access_denied', roomId);
       socket.join(roomId);
@@ -1294,7 +1303,7 @@ module.exports = function initSocketHandlers(deps) {
       const roomId = asString(isObj ? data.roomId : data);
       if(!roomId) return;
       const sessionUser = await getSocketUser(socket);
-      if(!(await canAccessRoom(sessionUser, roomId))) return socket.emit('room_access_denied', roomId);
+      if(!sessionUser || !(await canAccessRoom(sessionUser, roomId))) return socket.emit('room_access_denied', roomId);
       // Messages cibles : ceux du compte connecte uniquement (data.userId ignore)
       const requesterId = sessionUser ? sessionUser.secretCode : '';
       const page = isObj ? data.page : 0;

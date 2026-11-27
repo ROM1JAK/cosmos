@@ -4037,3 +4037,20 @@ input[type="range"]:focus-visible {
         scroll-behavior: auto !important;
     }
 }
+
+/* ===== Page de connexion (bloque l'application tant qu'on n'est pas connecte) ===== */
+body.auth-locked > *:not(#login-modal):not(script) { display: none !important; }
+.auth-gate { position: fixed; inset: 0; z-index: 10000; display: flex; align-items: center; justify-content: center; padding: max(16px, env(safe-area-inset-top)) 16px max(16px, env(safe-area-inset-bottom)); background: radial-gradient(ellipse at top, var(--accent-muted, rgba(88,101,242,0.15)), transparent 60%), var(--bg-primary); overflow-y: auto; }
+.auth-gate.hidden { display: none; }
+.auth-gate-box { width: 100%; max-width: 380px; background: var(--bg-secondary, #1e1f22); border: 1px solid rgba(255,255,255,0.08); border-radius: 16px; padding: 32px 24px 24px; box-shadow: 0 20px 60px rgba(0,0,0,0.45); text-align: center; }
+.auth-gate-logo { width: 72px; height: 72px; border-radius: 18px; object-fit: cover; margin-bottom: 12px; }
+.auth-gate-title { margin: 0 0 4px; font-size: 1.8rem; letter-spacing: 0.04em; }
+.auth-gate-subtitle { margin: 0 0 20px; color: var(--text-muted, #a0a3ab); }
+.auth-gate-form { display: flex; flex-direction: column; gap: 6px; text-align: left; }
+.auth-gate-label { font-size: 0.8rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; color: var(--text-muted, #a0a3ab); margin-top: 6px; }
+.auth-gate-form .modal-input { width: 100%; box-sizing: border-box; font-size: 16px; min-height: 44px; }
+.auth-gate-form .btn-primary { margin-top: 14px; min-height: 44px; font-size: 1rem; }
+.auth-gate-form .btn-primary:disabled { opacity: 0.6; cursor: wait; }
+.auth-gate-error { color: #da373c; margin: 10px 0 0; text-align: center; }
+.auth-gate-hint { font-size: 0.8rem; color: var(--text-muted, #a0a3ab); margin: 12px 0 0; text-align: center; }
+.auth-gate-loading { padding: 16px 0; color: var(--text-muted, #a0a3ab); }

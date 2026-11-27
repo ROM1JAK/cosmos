@@ -17,19 +17,59 @@ function openAccountUI() {
 	else openLoginModal();
 }
 
+// Page de connexion plein ecran : tant qu'on n'est pas connecte, l'application est masquee
+function setLoginGateLoading(isLoading) {
+	const loading = document.getElementById('auth-gate-loading');
+	const form = document.getElementById('auth-gate-form');
+	if (loading) loading.classList.toggle('hidden', !isLoading);
+	if (form) form.classList.toggle('hidden', !!isLoading);
+}
+
+function setLoginSubmitting(isSubmitting) {
+	const btn = document.getElementById('auth-gate-submit');
+	if (!btn) return;
+	btn.disabled = !!isSubmitting;
+	btn.textContent = isSubmitting ? 'Connexion…' : 'Entrer';
+}
+
 function openLoginModal() {
-	document.getElementById('login-modal').classList.remove('hidden');
-	document.getElementById('login-error-msg').style.display = 'none';
+	document.body.classList.add('auth-locked');
+	const gate = document.getElementById('login-modal');
+	if (gate) gate.classList.remove('hidden');
+	setLoginGateLoading(false);
+	setLoginSubmitting(false);
+	const err = document.getElementById('login-error-msg');
+	if (err) err.style.display = 'none';
+	const pseudoInput = document.getElementById('loginPseudoInput');
+	if (pseudoInput) {
+		try { if (!pseudoInput.value) pseudoInput.value = localStorage.getItem('rp_username') || ''; } catch (_error) { /* stockage indisponible */ }
+		const target = pseudoInput.value ? document.getElementById('loginCodeInput') : pseudoInput;
+		if (target) setTimeout(() => target.focus(), 0);
+	}
 }
 
 function closeLoginModal() {
-	document.getElementById('login-modal').classList.add('hidden');
+	const gate = document.getElementById('login-modal');
+	if (gate) gate.classList.add('hidden');
+	document.body.classList.remove('auth-locked');
+	setLoginSubmitting(false);
+	const codeInput = document.getElementById('loginCodeInput');
+	if (codeInput) codeInput.value = '';
 }
 
 function submitLogin() {
-	const pseudo = document.getElementById('loginPseudoInput').value.trim();
-	const code = document.getElementById('loginCodeInput').value.trim();
-	if (pseudo && code) socket.emit('login_request', { username: pseudo, code: code });
+	const pseudoInput = document.getElementById('loginPseudoInput');
+	const codeInput = document.getElementById('loginCodeInput');
+	const pseudo = pseudoInput ? pseudoInput.value.trim() : '';
+	const code = codeInput ? codeInput.value.trim() : '';
+	const err = document.getElementById('login-error-msg');
+	if (!pseudo || !code) {
+		if (err) { err.textContent = 'Renseigne ton pseudo et ton code secret.'; err.style.display = 'block'; }
+		return;
+	}
+	if (err) err.style.display = 'none';
+	setLoginSubmitting(true);
+	socket.emit('login_request', { username: pseudo, code: code });
 }
 
 function logoutUser() {
@@ -159,7 +199,9 @@ function checkAutoLogin() {
 		savedToken = localStorage.getItem('rp_token');
 	} catch (_error) { /* stockage indisponible (mode privé, cookies bloqués) */ }
 	// Jeton de session opaque (prioritaire) ; ancien rp_code : une derniere connexion puis migration vers un jeton
-	if (savedToken) socket.emit('login_with_token', { token: savedToken });
-	else if (savedUser && savedCode) socket.emit('login_request', { username: savedUser, code: savedCode });
+	// Reconnexion socket alors qu'on est deja connecte : on se re-authentifie sans reafficher la page
+	const alreadyLoggedIn = typeof PLAYER_ID !== 'undefined' && !!PLAYER_ID;
+	if (savedToken) { if (!alreadyLoggedIn) setLoginGateLoading(true); socket.emit('login_with_token', { token: savedToken }); }
+	else if (savedUser && savedCode) { if (!alreadyLoggedIn) setLoginGateLoading(true); socket.emit('login_request', { username: savedUser, code: savedCode }); }
 	else openLoginModal();
 }

@@ -11,7 +11,7 @@
     <link rel="stylesheet" href="assets/css/style.css">
     <link rel="icon" type="image/png" href="assets/img/icone.png">
 </head>
-<body data-theme="default">
+<body data-theme="default" class="auth-locked">
 
     <!-- [NOUVEAU] Bandeau d'alerte global Admin -->
 <div id="global-alert-banner" class="global-alert-banner hidden">
@@ -60,13 +60,24 @@
 
     <div id="mobile-overlay" onclick="toggleSidebar(false)"></div>
 
-    <div id="login-modal" class="modal-overlay hidden">
-        <div class="modal-box">
-            <h2>Connexion</h2>
-            <input type="text" id="loginPseudoInput" placeholder="Pseudo" class="modal-input">
-            <input type="password" id="loginCodeInput" placeholder="Code Secret" class="modal-input">
-            <button onclick="submitLogin()" class="btn-primary full-width" style="margin-top:10px;">Go</button>
-            <p id="login-error-msg" style="color: #da373c; margin-top: 10px; display:none;"></p>
+    <!-- Page de connexion : affichee tant que l'utilisateur n'est pas connecte -->
+    <div id="login-modal" class="auth-gate" role="dialog" aria-modal="true" aria-labelledby="auth-gate-title">
+        <div class="auth-gate-box">
+            <img src="assets/img/icone.png" alt="" class="auth-gate-logo" width="72" height="72">
+            <h1 id="auth-gate-title" class="auth-gate-title">Cosmos</h1>
+            <p class="auth-gate-subtitle">Connecte-toi pour rejoindre le jeu.</p>
+            <div id="auth-gate-loading" class="auth-gate-loading hidden" aria-live="polite">
+                <i class="fa-solid fa-circle-notch fa-spin" aria-hidden="true"></i> Connexion en cours…
+            </div>
+            <form id="auth-gate-form" class="auth-gate-form" onsubmit="event.preventDefault(); submitLogin();" novalidate>
+                <label for="loginPseudoInput" class="auth-gate-label">Pseudo</label>
+                <input type="text" id="loginPseudoInput" placeholder="Ton pseudo" class="modal-input" autocomplete="username" autocapitalize="off" spellcheck="false" maxlength="100">
+                <label for="loginCodeInput" class="auth-gate-label">Code secret</label>
+                <input type="password" id="loginCodeInput" placeholder="Ton code secret" class="modal-input" autocomplete="current-password" maxlength="200">
+                <button type="submit" id="auth-gate-submit" class="btn-primary full-width">Entrer</button>
+                <p id="login-error-msg" class="auth-gate-error" role="alert" style="display:none;"></p>
+                <p class="auth-gate-hint">Nouveau pseudo ? Un compte est créé automatiquement avec le code choisi.</p>
+            </form>
         </div>
     </div>
 
