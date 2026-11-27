@@ -100,6 +100,41 @@ let liveNewsBootstrapped = false;
 let liveNewsUnreadIds = new Set();
 let cosmosTensionCache = null;
 
+// --- HELPERS DE SÉCURITÉ (XSS) ---
+// escapeHtml() (api.js) échappe & < > " et renvoie '' pour null/undefined.
+// Pour une valeur injectée dans une chaîne JS entre apostrophes dans un attribut HTML (onclick="f('...')") :
+// on échappe d'abord pour JS, puis pour HTML (le navigateur décode les entités avant d'exécuter le JS).
+function escJsArg(value) {
+    const js = String(value ?? '')
+        .replace(/\\/g, '\\\\')
+        .replace(/'/g, "\\'")
+        .replace(/"/g, '\\"')
+        .replace(/\r\n|\r|\n/g, '\\n')
+        .split(String.fromCharCode(0x2028)).join(' ')
+        .split(String.fromCharCode(0x2029)).join(' ')
+        .replace(/</g, '\\x3C');
+    return escapeHtml(js);
+}
+// Couleur / valeur CSS sûre pour style="..." : refuse ; " ' < > { } \ url( expression(
+function safeCss(value, fallback = '') {
+    const v = String(value ?? '').trim();
+    if(!v) return fallback;
+    if(/[;"'<>{}\\]|url\s*\(|expression\s*\(/i.test(v)) return fallback;
+    return v;
+}
+function debounce(fn, wait = 200) {
+    let timer = null;
+    return function(...args) {
+        clearTimeout(timer);
+        timer = setTimeout(() => fn.apply(this, args), wait);
+    };
+}
+
+function syncLiveNewsFromArticles() {
+    renderLiveNewsTicker();
+    updatePresseLiveToggleUI();
+}
+
 function isJournalistCharacter(char) {
     const role = String(char?.role || '').toLowerCase();
     return role.includes('journaliste') || role.includes('presse');
@@ -341,9 +376,9 @@ const LIVE_NEWS_MAX_ITEMS = 5;
 
 let globalSearchFilter = 'all';
 let currentNotificationFilter = localStorage.getItem(NOTIFICATION_FILTER_STORAGE_KEY) || 'all';
-let recentActivity = loadJsonStorage(RECENT_ACTIVITY_STORAGE_KEY, []);
+let recentActivity = (() => { const v = loadJsonStorage(RECENT_ACTIVITY_STORAGE_KEY, []); return Array.isArray(v) ? v : []; })();
 let favoritesState = normalizeFavoritesState(loadJsonStorage(FAVORITES_STORAGE_KEY, null));
-let draftsState = loadJsonStorage(DRAFTS_STORAGE_KEY, {});
+let draftsState = (() => { const v = loadJsonStorage(DRAFTS_STORAGE_KEY, {}); return (v && typeof v === 'object' && !Array.isArray(v)) ? v : {}; })();
 
 function loadJsonStorage(key, fallback) {
     try {
@@ -355,7 +390,11 @@ function loadJsonStorage(key, fallback) {
 }
 
 function saveJsonStorage(key, value) {
-    localStorage.setItem(key, JSON.stringify(value));
+    try {
+        localStorage.setItem(key, JSON.stringify(value));
+    } catch (error) {
+        // Quota dépassé / stockage indisponible : on ignore pour ne pas casser l'UI.
+    }
 }
 
 function normalizeFavoritesState(value) {
@@ -375,12 +414,21 @@ function saveFavoritesState() {
 }
 
 function saveDraftsState() {
+    clearTimeout(saveDraftsState._timer);
+    saveDraftsState._timer = null;
     saveJsonStorage(DRAFTS_STORAGE_KEY, draftsState);
 }
 
+// Les brouillons sont synchronisés à chaque frappe : on regroupe les écritures localStorage.
+function scheduleSaveDraftsState() {
+    clearTimeout(saveDraftsState._timer);
+    saveDraftsState._timer = setTimeout(saveDraftsState, 400);
+}
+window.addEventListener('beforeunload', () => { if(saveDraftsState._timer) saveDraftsState(); });
+
 function setDraftValue(key, value) {
     draftsState[key] = value;
-    saveDraftsState();
+    scheduleSaveDraftsState();
 }
 
 function clearDraftValue(key) {
@@ -548,10 +596,10 @@ function getFilteredGlobalSearchEntries(query) {
     return entries
         .map(item => ({
             ...item,
-            score: item.label.toLowerCase().includes(normalized) ? 3 : item.meta.toLowerCase().includes(normalized) ? 2 : item.keywords.toLowerCase().includes(normalized) ? 1 : 0
+            score: String(item.label || '').toLowerCase().includes(normalized) ? 3 : String(item.meta || '').toLowerCase().includes(normalized) ? 2 : String(item.keywords || '').toLowerCase().includes(normalized) ? 1 : 0
         }))
         .filter(item => item.score > 0)
-        .sort((left, right) => right.score - left.score || left.label.localeCompare(right.label, 'fr'))
+        .sort((left, right) => right.score - left.score || String(left.label || '').localeCompare(String(right.label || ''), 'fr'))
         .slice(0, GLOBAL_SEARCH_MAX_RESULTS);
 }
 
@@ -575,15 +623,16 @@ function renderGlobalSearchResults(query) {
         <div class="global-search-result">
             <button type="button" class="global-search-result-main" onclick="openGlobalSearchResult('${item.type}', '${String(item.id).replace(/'/g, "\\'")}')">
                 <div class="global-search-result-type">${labels[item.type] || item.type}</div>
-                <strong style="color:${item.color || 'white'}">${escapeHtml(item.label)}</strong>
+                <strong style="color:${escapeHtml(safeCss(item.color, 'white'))}">${escapeHtml(item.label)}</strong>
                 <span>${escapeHtml(item.meta || '')}</span>
             </button>
             <button type="button" class="global-search-fav-btn ${isFavoriteItem(item.type, item.id) ? 'active' : ''}" onclick="toggleFavoriteFromSearch('${item.type}', '${String(item.id).replace(/'/g, "\\'")}')"><i class="fa-solid fa-star"></i></button>
         </div>`).join('');
 }
 
+const debouncedRenderGlobalSearchResults = debounce(renderGlobalSearchResults, 120);
 function handleGlobalSearchInput(value) {
-    renderGlobalSearchResults(value);
+    debouncedRenderGlobalSearchResults(value);
 }
 
 function openGlobalSearch() {
@@ -987,9 +1036,11 @@ function bindPersistentScroll(elementId, storageKey) {
     const el = document.getElementById(elementId);
     if(!el || el.dataset.scrollBound === '1') return;
     el.dataset.scrollBound = '1';
-    el.addEventListener('scroll', () => {
-        localStorage.setItem(storageKey, String(el.scrollTop));
-    }, { passive: true });
+    // Écriture localStorage regroupée (évite un accès synchrone à chaque événement scroll).
+    const persist = debounce(() => {
+        try { localStorage.setItem(storageKey, String(el.scrollTop)); } catch (e) {}
+    }, 150);
+    el.addEventListener('scroll', persist, { passive: true });
 }
 
 function restorePersistentScroll(storageKey, elementId) {
@@ -1213,7 +1264,7 @@ function renderWorldTimeline() {
         }[item.type] || 'fa-wave-square';
         const clickable = item.relatedView ? ' timeline-clickable' : '';
         const action = item.relatedView
-            ? `onclick="openTimelineTarget('${item.relatedView}', ${JSON.stringify(item.relatedData || {}).replace(/"/g, '&quot;')})"`
+            ? `onclick="openTimelineTarget('${escJsArg(item.relatedView)}', ${escapeHtml(JSON.stringify(item.relatedData || {}))})"`
             : '';
         return `<div class="accueil-timeline-item accueil-timeline-${item.tone || 'post'}${clickable}" ${action}>
             <div class="accueil-timeline-icon"><i class="fa-solid ${icon}"></i></div>
@@ -1251,8 +1302,10 @@ async function toggleRecording(source) {
             mediaRecorder.start(); isRecording = true; btn.classList.add('recording');
         } catch (err) { alert("Impossible d'accéder au micro : " + err); }
     } else {
-        mediaRecorder.stop();
+        if (!mediaRecorder) { isRecording = false; btn.classList.remove('recording'); return; }
         mediaRecorder.onstop = async () => {
+            // Libère le micro (sinon l'indicateur d'enregistrement reste actif).
+            try { mediaRecorder.stream.getTracks().forEach(track => track.stop()); } catch (e) {}
             const audioBlob = new Blob(audioChunks, { type: 'audio/webm' });
             btn.classList.remove('recording'); isRecording = false;
             if (source === 'chat') { stageAttachment(audioBlob, 'audio'); } 
@@ -1263,6 +1316,7 @@ async function toggleRecording(source) {
                 else { document.getElementById('postFileStatus').innerHTML = 'Erreur envoi.'; }
             } else if (source === 'comment') { stageCommentMedia({ files: [audioBlob] }, 'audio'); }
         };
+        mediaRecorder.stop();
     }
 }
 
@@ -1271,12 +1325,19 @@ function stageAttachment(file, type) {
     pendingAttachment = { file, type };
     const stagingDiv = document.getElementById('chat-staging'); stagingDiv.classList.remove('hidden');
     let previewHTML = '';
-    if (type === 'image') { const url = URL.createObjectURL(file); previewHTML = `<img src="${url}" class="staging-preview">`; } 
+    if (stageAttachment._objectUrl) { URL.revokeObjectURL(stageAttachment._objectUrl); stageAttachment._objectUrl = null; }
+    if (type === 'image') { const url = URL.createObjectURL(file); stageAttachment._objectUrl = url; previewHTML = `<img src="${url}" class="staging-preview">`; }
     else if (type === 'video') { previewHTML = `<div class="staging-preview" style="background:#000; color:white; display:flex; align-items:center; justify-content:center;"><i class="fa-solid fa-video"></i></div>`; } 
     else if (type === 'audio') { previewHTML = `<div class="staging-preview" style="background:#222; color:white; display:flex; align-items:center; justify-content:center;"><i class="fa-solid fa-microphone"></i></div>`; }
-    stagingDiv.innerHTML = `${previewHTML}<span class="staging-info">${type === 'audio' ? 'Message Vocal' : file.name}</span><button class="btn-clear-stage" onclick="clearStaging()"><i class="fa-solid fa-xmark"></i></button>`;
+    stagingDiv.innerHTML = `${previewHTML}<span class="staging-info">${type === 'audio' ? 'Message Vocal' : escapeHtml(file.name)}</span><button class="btn-clear-stage" onclick="clearStaging()"><i class="fa-solid fa-xmark"></i></button>`;
 }
-function clearStaging() { pendingAttachment = null; document.getElementById('chat-staging').classList.add('hidden'); document.getElementById('chat-staging').innerHTML = ""; }
+function clearStaging() {
+    pendingAttachment = null;
+    if (stageAttachment._objectUrl) { URL.revokeObjectURL(stageAttachment._objectUrl); stageAttachment._objectUrl = null; }
+    const stagingDiv = document.getElementById('chat-staging');
+    if (!stagingDiv) return;
+    stagingDiv.classList.add('hidden'); stagingDiv.innerHTML = "";
+}
 
 function setupEmojiPicker() {
     const picker = document.getElementById('emoji-picker'); picker.innerHTML = '';
@@ -1316,8 +1377,9 @@ document.getElementById('txtInput').addEventListener('input', function(e) {
 socket.on('ombra_message', (data) => { appendOmbraMessage(data._id, data.alias, data.content, data.date, data.alias === ombraAlias); });
 socket.on('ombra_history', (history) => {
     const messages = document.getElementById('ombra-messages');
+    if(!messages) return;
     messages.innerHTML = '';
-    history.forEach(m => appendOmbraMessage(m._id, m.alias, m.content, m.date, m.alias === ombraAlias));
+    (Array.isArray(history) ? history : []).forEach(m => appendOmbraMessage(m._id, m.alias, m.content, m.date, m.alias === ombraAlias));
 });
 socket.on('ombra_message_deleted', (msgId) => {
     const el = document.getElementById(`ombra-${msgId}`);
@@ -1342,7 +1404,7 @@ socket.on('login_success', (data) => {
     localStorage.setItem('last_tab_user_id', PLAYER_ID);
     switchView(getRecentReturnView());
 });
-socket.on('login_error', (msg) => { const el = document.getElementById('login-error-msg'); el.textContent = msg; el.style.display = 'block'; });
+socket.on('login_error', (msg) => { const el = document.getElementById('login-error-msg'); if(!el) return; el.textContent = msg; el.style.display = 'block'; });
 socket.on('post_error', (msg) => { if(msg) alert(msg); });
 socket.on('username_change_success', (newName) => { USERNAME = newName; localStorage.setItem('rp_username', newName); document.getElementById('player-id-display').textContent = `Compte : ${USERNAME}`; document.getElementById('settings-msg').textContent = "OK !"; });
 socket.on('username_change_error', (msg) => { document.getElementById('settings-msg').textContent = msg; });
@@ -1359,7 +1421,7 @@ socket.on('all_chars_online', (chars) => {
     const listDiv = document.getElementById('online-users-list');
     if(!listDiv) return;
     listDiv.innerHTML = '';
-    if(!chars.length) {
+    if(!Array.isArray(chars) || !chars.length) {
         listDiv.innerHTML = '<div style="padding:14px 12px;color:var(--text-dim);font-size:0.78rem;font-style:italic;">Aucun personnage en ligne.</div>';
         return;
     }
@@ -1369,12 +1431,13 @@ socket.on('all_chars_online', (chars) => {
         if(!grouped[c.ownerUsername]) grouped[c.ownerUsername] = [];
         grouped[c.ownerUsername].push(c);
     });
+    const fragment = document.createDocumentFragment();
     Object.entries(grouped).forEach(([owner, ownerChars]) => {
         // Header du joueur
         const ownerDiv = document.createElement('div');
         ownerDiv.className = 'online-owner-header';
-        ownerDiv.innerHTML = `<span class="status-dot"></span><span class="online-owner-name">${owner}</span>`;
-        listDiv.appendChild(ownerDiv);
+        ownerDiv.innerHTML = `<span class="status-dot"></span><span class="online-owner-name">${escapeHtml(owner)}</span>`;
+        fragment.appendChild(ownerDiv);
         // Bloc encadré avec ses personnages
         const block = document.createElement('div');
         block.className = 'online-chars-block';
@@ -1383,15 +1446,16 @@ socket.on('all_chars_online', (chars) => {
             item.className = 'online-char-item';
             item.onclick = () => openProfile(char.name);
             item.innerHTML = `
-                <img src="${char.avatar}" class="online-char-avatar" alt="${char.name}">
+                <img src="${escapeHtml(char.avatar)}" class="online-char-avatar" alt="${escapeHtml(char.name)}">
                 <div class="online-char-info">
-                    <span class="online-char-name" style="color:${char.color||'var(--text-normal)'};">${char.name}</span>
-                    <span class="online-char-role">${char.role||''}</span>
+                    <span class="online-char-name" style="color:${escapeHtml(safeCss(char.color, 'var(--text-normal)'))};">${escapeHtml(char.name)}</span>
+                    <span class="online-char-role">${escapeHtml(char.role||'')}</span>
                 </div>`;
             block.appendChild(item);
         });
-        listDiv.appendChild(block);
+        fragment.appendChild(block);
     });
+    listDiv.appendChild(fragment);
 });
 socket.on('force_history_refresh', (data) => {
     if (currentRoomId === data.roomId && !currentDmTarget) {
@@ -1404,9 +1468,11 @@ const txtInput = document.getElementById('txtInput');
 txtInput.addEventListener('input', () => {
     if(currentDmTarget) return; 
     const name = currentSelectedChar ? currentSelectedChar.name : "Quelqu'un";
-    socket.emit('typing_start', { roomId: currentRoomId, charName: name });
+    const roomId = currentRoomId;
+    // N'émet typing_start qu'au début d'une rafale de frappe (pas à chaque touche).
+    if(!typingTimeout) socket.emit('typing_start', { roomId, charName: name });
     clearTimeout(typingTimeout);
-    typingTimeout = setTimeout(() => { socket.emit('typing_stop', { roomId: currentRoomId, charName: name }); }, 1000);
+    typingTimeout = setTimeout(() => { typingTimeout = null; socket.emit('typing_stop', { roomId, charName: name }); }, 1000);
 });
 socket.on('display_typing', (data) => { if(data.roomId === currentRoomId && !currentDmTarget) { document.getElementById('typing-indicator').classList.remove('hidden'); document.getElementById('typing-text').textContent = `${data.charName} écrit...`; } });
 socket.on('hide_typing', (data) => { if(data.roomId === currentRoomId) document.getElementById('typing-indicator').classList.add('hidden'); });
@@ -1435,13 +1501,16 @@ socket.on('rooms_data', (rooms) => { allRooms = rooms; updateRoomListUI(); });
 socket.on('force_room_exit', (roomId) => { if(currentRoomId === roomId) joinRoom('global'); });
 function updateRoomListUI() {
     const list = document.getElementById('roomList');
-    list.innerHTML = `<div class="room-item ${(currentRoomId === 'global' && !currentDmTarget)?'active':''} ${unreadRooms.has('global')?'unread':''}" onclick="joinRoom('global')"><span class="room-name">Salon Global</span></div>`;
-    allRooms.forEach(room => {
-        const delBtn = IS_ADMIN ? `<button class="btn-del-room" onclick="event.stopPropagation(); deleteRoom('${room._id}')"><i class="fa-solid fa-trash"></i></button>` : '';
+    if(!list) return;
+    let html = `<div class="room-item ${(currentRoomId === 'global' && !currentDmTarget)?'active':''} ${unreadRooms.has('global')?'unread':''}" onclick="joinRoom('global')"><span class="room-name">Salon Global</span></div>`;
+    (Array.isArray(allRooms) ? allRooms : []).forEach(room => {
+        const safeId = escJsArg(room._id);
+        const delBtn = IS_ADMIN ? `<button class="btn-del-room" onclick="event.stopPropagation(); deleteRoom('${safeId}')"><i class="fa-solid fa-trash"></i></button>` : '';
         const isUnread = unreadRooms.has(String(room._id)) ? 'unread' : '';
         const isActive = (String(currentRoomId) === String(room._id) && !currentDmTarget) ? 'active' : '';
-        list.innerHTML += `<div class="room-item ${isActive} ${isUnread}" onclick="joinRoom('${room._id}')"><span class="room-name">${room.name}</span>${delBtn}</div>`;
+        html += `<div class="room-item ${isActive} ${isUnread}" onclick="joinRoom('${safeId}')"><span class="room-name">${escapeHtml(room.name)}</span>${delBtn}</div>`;
     });
+    list.innerHTML = html;
 }
 
 function startDmFromList(target) { if (target !== USERNAME) openDm(target); }
@@ -1513,13 +1582,13 @@ function deleteCurrentDmHistory() { if(currentDmTarget && confirm("Supprimer his
 socket.on('dm_history_deleted', (target) => { if(currentDmTarget === target) document.getElementById('messages').innerHTML = "<i>Historique supprimé.</i>"; });
 socket.on('dm_contacts_data', (contacts) => { dmContacts = contacts; updateDmListUI(); });
 function updateDmListUI() {
-    const list = document.getElementById('dmList'); list.innerHTML = "";
-    dmContacts.forEach(contact => {
+    const list = document.getElementById('dmList'); if(!list) return;
+    list.innerHTML = (Array.isArray(dmContacts) ? dmContacts : []).map(contact => {
         const isActive = (currentDmTarget === contact) ? 'active' : '';
         const isUnread = unreadDms.has(contact) ? 'unread' : '';
-        const avatarUrl = `https://ui-avatars.com/api/?name=${contact}&background=random&color=fff&size=64`;
-        list.innerHTML += `<div class="dm-item ${isActive} ${isUnread}" onclick="openDm('${contact}')"><img src="${avatarUrl}" class="dm-avatar"><span>${contact}</span></div>`;
-    });
+        const avatarUrl = `https://ui-avatars.com/api/?name=${encodeURIComponent(contact)}&background=random&color=fff&size=64`;
+        return `<div class="dm-item ${isActive} ${isUnread}" onclick="openDm('${escJsArg(contact)}')"><img src="${escapeHtml(avatarUrl)}" class="dm-avatar"><span>${escapeHtml(contact)}</span></div>`;
+    }).join('');
 }
 socket.on('dm_history_data', (data) => {
     if (currentDmTarget !== data.target) return;
@@ -1540,10 +1609,16 @@ socket.on('receive_dm', (msg) => {
     if (!dmContacts.includes(other)) { dmContacts.push(other); updateDmListUI(); }
     if (currentDmTarget === other) {
         const existingIndex = currentChatMessages.findIndex(existing => String(existing._id || '') === String(msg._id || ''));
-        if (existingIndex >= 0) currentChatMessages[existingIndex] = msg;
-        else currentChatMessages.push(msg);
-        chatHistoryState.total = Math.max(Number(chatHistoryState.total) || 0, currentChatMessages.length);
-        renderCurrentChatMessages('bottom');
+        chatHistoryState.total = Math.max(Number(chatHistoryState.total) || 0, currentChatMessages.length + (existingIndex >= 0 ? 0 : 1));
+        if (existingIndex >= 0) {
+            currentChatMessages[existingIndex] = msg;
+            renderCurrentChatMessages('bottom');
+        } else {
+            // Ajout incrémental : évite de reconstruire tout l'historique à chaque DM.
+            currentChatMessages.push(msg);
+            displayMessage(msg, true);
+            scrollToBottom(true);
+        }
     } 
     else { unreadDms.add(other); updateDmListUI(); }
     updateDestinationBadges();
@@ -1700,14 +1775,19 @@ function toggleCharBar() {
 
 function updateUI() {
     const list = document.getElementById('myCharList'); const bar = document.getElementById('char-bar-horizontal');
-    list.innerHTML = ""; bar.innerHTML = "";
-    if(IS_ADMIN) bar.innerHTML += `<img src="https://cdn-icons-png.flaticon.com/512/1144/1144760.png" id="avatar-opt-narrateur" class="avatar-choice" title="Narrateur" onclick="selectCharacter('narrateur')">`;
+    if(!Array.isArray(myCharacters)) myCharacters = [];
+    // Construction en une passe (au lieu de innerHTML += dans la boucle, quadratique).
+    let listHtml = '';
+    let barHtml = IS_ADMIN ? `<img src="https://cdn-icons-png.flaticon.com/512/1144/1144760.png" id="avatar-opt-narrateur" class="avatar-choice" title="Narrateur" onclick="selectCharacter('narrateur')">` : '';
 
     myCharacters.forEach((char, index) => {
-        list.innerHTML += `<div class="char-item"><img src="${char.avatar}" class="mini-avatar"><div class="char-info"><div class="char-name-list" style="color:${char.color}">${char.name}</div><div class="char-role-list">${char.role}</div></div><div class="char-actions"><button class="btn-mini-action" onclick="prepareEditCharacter('${char._id}')"><i class="fa-solid fa-gear"></i></button><button class="btn-mini-action" onclick="deleteCharacter('${char._id}')" style="color:#da373c;"><i class="fa-solid fa-trash"></i></button></div></div>`;
-        bar.innerHTML += `<img src="${char.avatar}" id="avatar-opt-${char._id}" class="avatar-choice" title="${char.name}" onclick="selectCharacter('${char._id}')">`;
+        const safeId = escJsArg(char._id);
+        listHtml += `<div class="char-item"><img src="${escapeHtml(char.avatar)}" class="mini-avatar"><div class="char-info"><div class="char-name-list" style="color:${escapeHtml(safeCss(char.color))}">${escapeHtml(char.name)}</div><div class="char-role-list">${escapeHtml(char.role)}</div></div><div class="char-actions"><button class="btn-mini-action" onclick="prepareEditCharacter('${safeId}')"><i class="fa-solid fa-gear"></i></button><button class="btn-mini-action" onclick="deleteCharacter('${safeId}')" style="color:#da373c;"><i class="fa-solid fa-trash"></i></button></div></div>`;
+        barHtml += `<img src="${escapeHtml(char.avatar)}" id="avatar-opt-${escapeHtml(char._id)}" class="avatar-choice" title="${escapeHtml(char.name)}" onclick="selectCharacter('${safeId}')">`;
         if (index === 0 && !currentFeedCharId) currentFeedCharId = char._id;
     });
+    if(list) list.innerHTML = listHtml;
+    if(bar) bar.innerHTML = barHtml;
 
     if (!currentSelectedChar) { if(myCharacters.length > 0) selectCharacter(myCharacters[0]._id); else if(IS_ADMIN) selectCharacter('narrateur'); }
     else selectCharacter(currentSelectedChar._id);
@@ -1747,14 +1827,14 @@ function updateFeedCharUI() {
     const avatarSrc = char ? char.avatar : 'https://cdn-icons-png.flaticon.com/512/1144/1144760.png';
     container.innerHTML = `
         <div class="feed-char-trigger" onclick="toggleFeedCharDropdown()" title="Changer de personnage pour le Feed">
-            <img src="${avatarSrc}" class="feed-char-avatar-btn" id="feed-active-avatar">
+            <img src="${escapeHtml(avatarSrc)}" class="feed-char-avatar-btn" id="feed-active-avatar">
             <i class="fa-solid fa-chevron-down feed-char-chevron"></i>
         </div>
         <div id="feed-char-dropdown" class="feed-char-dropdown hidden">
             ${myCharacters.map(c => `
-                <div class="feed-char-option ${c._id === currentFeedCharId ? 'active' : ''}" onclick="selectFeedChar('${c._id}')">
-                    <img src="${c.avatar}" class="feed-char-opt-avatar">
-                    <div><div class="feed-char-opt-name" style="color:${c.color}">${c.name}</div><div class="feed-char-opt-role">${c.role}</div></div>
+                <div class="feed-char-option ${c._id === currentFeedCharId ? 'active' : ''}" onclick="selectFeedChar('${escJsArg(c._id)}')">
+                    <img src="${escapeHtml(c.avatar)}" class="feed-char-opt-avatar">
+                    <div><div class="feed-char-opt-name" style="color:${escapeHtml(safeCss(c.color))}">${escapeHtml(c.name)}</div><div class="feed-char-opt-role">${escapeHtml(c.role)}</div></div>
                     ${c._id === currentFeedCharId ? '<i class="fa-solid fa-check" style="margin-left:auto; color:var(--accent);"></i>' : ''}
                 </div>`).join('')}
         </div>`;
@@ -1776,14 +1856,14 @@ function updatePresseCharUI() {
     const avatarSrc = char ? char.avatar : 'https://cdn-icons-png.flaticon.com/512/1144/1144760.png';
     container.innerHTML = `
         <div class="feed-char-trigger" onclick="togglePresseCharDropdown()" title="Changer de journaliste">
-            <img src="${avatarSrc}" class="feed-char-avatar-btn">
+            <img src="${escapeHtml(avatarSrc)}" class="feed-char-avatar-btn">
             <i class="fa-solid fa-chevron-down feed-char-chevron"></i>
         </div>
         <div id="presse-char-dropdown" class="feed-char-dropdown hidden">
             ${journalistChars.length === 0 ? '<div style="padding:12px; color:#777; font-size:0.82rem;">Aucun journaliste</div>' : journalistChars.map(c => `
-                <div class="feed-char-option ${c._id === currentPresseCharId ? 'active' : ''}" onclick="selectPresseChar('${c._id}')">
-                    <img src="${c.avatar}" class="feed-char-opt-avatar">
-                    <div><div class="feed-char-opt-name" style="color:${c.color}">${c.name}</div><div class="feed-char-opt-role">${c.role}</div></div>
+                <div class="feed-char-option ${c._id === currentPresseCharId ? 'active' : ''}" onclick="selectPresseChar('${escJsArg(c._id)}')">
+                    <img src="${escapeHtml(c.avatar)}" class="feed-char-opt-avatar">
+                    <div><div class="feed-char-opt-name" style="color:${escapeHtml(safeCss(c.color))}">${escapeHtml(c.name)}</div><div class="feed-char-opt-role">${escapeHtml(c.role)}</div></div>
                     ${c._id === currentPresseCharId ? '<i class="fa-solid fa-check" style="margin-left:auto; color:var(--accent);"></i>' : ''}
                 </div>`).join('')}
         </div>`;
@@ -2134,9 +2214,9 @@ function renderProfileActivityArchive() {
             <div class="profile-mini-post-meta">
                 <span><i class="fa-solid fa-heart" style="color:var(--danger);"></i> ${getPostLikeCountLabel(post)}</span>
                 <span><i class="fa-regular fa-comment"></i> ${Array.isArray(post.comments) ? post.comments.length : 0}</span>
-                <span style="color:var(--text-muted);">${post.date || ''}</span>
+                <span style="color:var(--text-muted);">${escapeHtml(post.date || '')}</span>
                 <span class="profile-mini-post-open"><i class="fa-solid fa-up-right-from-square"></i> Ouvrir</span>
-                ${IS_ADMIN ? `<button class="admin-stat-btn" onclick="event.stopPropagation(); openAdminStatsModal('${post._id}', '${getPostLikeCountLabel(post).replace(/'/g, "\\'")}')"><i class="fa-solid fa-pen"></i></button>` : ''}
+                ${IS_ADMIN ? `<button class="admin-stat-btn" onclick="event.stopPropagation(); openAdminStatsModal('${escJsArg(post._id)}', '${escJsArg(getPostLikeCountLabel(post))}')"><i class="fa-solid fa-pen"></i></button>` : ''}
             </div>`;
         activityFeed.appendChild(mini);
     });
@@ -2194,6 +2274,7 @@ function editMyCharFromProfile() {
 }
 
 socket.on('char_profile_data', (char) => {
+    if(!char) return;
     const isSameProfile = currentProfileChar && String(currentProfileChar._id) === String(char._id);
     currentProfileChar = char;
     if(!isSameProfile) currentProfileActivityPage = 1;
@@ -2218,8 +2299,8 @@ socket.on('char_profile_data', (char) => {
     if(char.partyName) {
         partyBadgeEl.style.display = 'block';
         partyBadgeEl.innerHTML = char.partyLogo 
-            ? `<span class="profile-party-tag"><img src="${char.partyLogo}" class="party-logo" style="width:18px;height:18px;"> ${char.partyName}</span>`
-            : `<span class="profile-party-tag">🏛️ ${char.partyName}</span>`;
+            ? `<span class="profile-party-tag"><img src="${escapeHtml(char.partyLogo)}" class="party-logo" style="width:18px;height:18px;"> ${escapeHtml(char.partyName)}</span>`
+            : `<span class="profile-party-tag">🏛️ ${escapeHtml(char.partyName)}</span>`;
     } else {
         partyBadgeEl.style.display = 'none';
     }
@@ -2243,14 +2324,14 @@ socket.on('char_profile_data', (char) => {
     setBioWithVoirPlus('profileDesc', char.description || '');
     document.getElementById('profileOwner').textContent = `Joué par : ${char.ownerUsername || "Inconnu"}`;
     if(char.partyName && char.partyLogo) {
-        document.getElementById('profileOwner').innerHTML += ` <span class="party-badge" style="display:inline-flex;"><img src="${char.partyLogo}" class="party-logo"> ${char.partyName}</span>`;
+        document.getElementById('profileOwner').insertAdjacentHTML('beforeend', ` <span class="party-badge" style="display:inline-flex;"><img src="${escapeHtml(char.partyLogo)}" class="party-logo"> ${escapeHtml(char.partyName)}</span>`);
     }
 
     // [CITÉS] Badge "Président de X" si ce perso est président d'une cité
-    const presidedCity = citiesData.find(c => c.president && c.president.toLowerCase() === char.name.toLowerCase());
+    const presidedCity = citiesData.find(c => c.president && String(c.president).toLowerCase() === String(char.name || '').toLowerCase());
     const presidentBadgeEl = document.getElementById('profilePresidentBadge');
     if(presidedCity && presidentBadgeEl) {
-        presidentBadgeEl.innerHTML = `<span class="president-badge"><i class="fa-solid fa-landmark"></i> Président de ${presidedCity.name}</span>`;
+        presidentBadgeEl.innerHTML = `<span class="president-badge"><i class="fa-solid fa-landmark"></i> Président de ${escapeHtml(presidedCity.name)}</span>`;
         presidentBadgeEl.style.display = 'block';
     } else if(presidentBadgeEl) {
         presidentBadgeEl.style.display = 'none';
@@ -2308,18 +2389,17 @@ socket.on('char_profile_data', (char) => {
     const companiesGrid = document.getElementById('profileCompaniesGrid');
     if(char.companies && char.companies.length > 0) {
         companiesSection.style.display = 'block';
-        companiesGrid.innerHTML = '';
-        char.companies.forEach((co, idx) => {
-            const delBtn = IS_ADMIN ? `<button class="company-card-del" onclick="adminRemoveCompany('${char._id}', ${idx})" title="Retirer"><i class="fa-solid fa-xmark"></i></button>` : '';
-            companiesGrid.innerHTML += `
+        companiesGrid.innerHTML = char.companies.map((co, idx) => {
+            const delBtn = IS_ADMIN ? `<button class="company-card-del" onclick="adminRemoveCompany('${escJsArg(char._id)}', ${idx})" title="Retirer"><i class="fa-solid fa-xmark"></i></button>` : '';
+            return `
                 <div class="company-card">
                     ${delBtn}
-                    <div class="company-card-logo">${co.logo ? `<img src="${co.logo}" alt="${co.name}">` : `<i class="fa-solid fa-building"></i>`}</div>
-                    <div class="company-card-name">${co.name}</div>
-                    <div class="company-card-role">${co.role || ''}</div>
-                    ${co.description ? `<div class="company-card-desc">${co.description}</div>` : ''}
+                    <div class="company-card-logo">${co.logo ? `<img src="${escapeHtml(co.logo)}" alt="${escapeHtml(co.name)}">` : `<i class="fa-solid fa-building"></i>`}</div>
+                    <div class="company-card-name">${escapeHtml(co.name)}</div>
+                    <div class="company-card-role">${escapeHtml(co.role || '')}</div>
+                    ${co.description ? `<div class="company-card-desc">${escapeHtml(co.description)}</div>` : ''}
                 </div>`;
-        });
+        }).join('');
     } else {
         companiesSection.style.display = IS_ADMIN ? 'block' : 'none';
         if(IS_ADMIN) companiesGrid.innerHTML = '<div style="color:var(--text-muted); font-size:0.82rem; font-style:italic;">Aucune entreprise. Cliquez sur "Entreprises" pour en ajouter.</div>';
@@ -2361,20 +2441,24 @@ function saveBio() {
 function openCompanyModal() {
     if(!currentProfileChar) return;
     const list = document.getElementById('company-existing-list');
+    if(!list) return;
     list.innerHTML = '';
     if(currentProfileChar.companies && currentProfileChar.companies.length > 0) {
+        const safeCharId = escJsArg(currentProfileChar._id);
+        let html = '';
         currentProfileChar.companies.forEach((co, idx) => {
             const revenueHTML = IS_ADMIN
-                ? `<span style="font-size:0.7rem;color:var(--accent-soft);margin-right:4px;">${(co.revenue||0)>0 ? formatStockValue(co.revenue)+' CA' : 'CA: —'}</span><button onclick="adminSetCompanyRevenue('${currentProfileChar._id}','${co.name.replace(/'/g,"&apos;")}',${co.revenue||0})" style="background:none;border:none;color:var(--accent);cursor:pointer;font-size:0.85rem;" title="Modifier CA"><i class="fa-solid fa-coins"></i></button>`
+                ? `<span style="font-size:0.7rem;color:var(--accent-soft);margin-right:4px;">${(co.revenue||0)>0 ? formatStockValue(co.revenue)+' CA' : 'CA: —'}</span><button onclick="adminSetCompanyRevenue('${safeCharId}','${escJsArg(co.name)}',${Number(co.revenue)||0})" style="background:none;border:none;color:var(--accent);cursor:pointer;font-size:0.85rem;" title="Modifier CA"><i class="fa-solid fa-coins"></i></button>`
                 : `${(co.revenue||0)>0 ? `<span style="font-size:0.7rem;color:var(--accent-soft);">${formatStockValue(co.revenue)} CA</span>` : ''}`;
-            list.innerHTML += `<div style="display:flex; align-items:center; gap:8px; padding:8px; background:var(--bg-primary); border-radius:var(--radius-sm); margin-bottom:6px;">
-                ${co.logo ? `<img src="${co.logo}" style="width:28px;height:28px;border-radius:50%;object-fit:cover;">` : '<i class="fa-solid fa-building" style="color:var(--text-muted);"></i>'}
-                <span style="flex:1; font-weight:600;">${co.name}</span>
+            html += `<div style="display:flex; align-items:center; gap:8px; padding:8px; background:var(--bg-primary); border-radius:var(--radius-sm); margin-bottom:6px;">
+                ${co.logo ? `<img src="${escapeHtml(co.logo)}" style="width:28px;height:28px;border-radius:50%;object-fit:cover;">` : '<i class="fa-solid fa-building" style="color:var(--text-muted);"></i>'}
+                <span style="flex:1; font-weight:600;">${escapeHtml(co.name)}</span>
                 ${revenueHTML}
-                <span style="font-size:0.75rem; color:var(--text-muted);">${co.role}</span>
-                <button onclick="adminRemoveCompany('${currentProfileChar._id}', ${idx}); closeCompanyModal();" style="background:none;border:none;color:var(--danger);cursor:pointer;"><i class="fa-solid fa-trash"></i></button>
+                <span style="font-size:0.75rem; color:var(--text-muted);">${escapeHtml(co.role || '')}</span>
+                <button onclick="adminRemoveCompany('${safeCharId}', ${idx}); closeCompanyModal();" style="background:none;border:none;color:var(--danger);cursor:pointer;"><i class="fa-solid fa-trash"></i></button>
             </div>`;
         });
+        list.innerHTML = html;
     } else {
         list.innerHTML = '<div style="color:var(--text-muted); font-size:0.82rem; margin-bottom:8px;">Aucune entreprise associée.</div>';
     }
@@ -2562,8 +2646,13 @@ function stopCharMpTyping() {
 }
 function emitCharMpTyping(roomId, label) {
     if(!roomId || !label) return;
+    // N'émet le start qu'au début d'une rafale (ou si la conversation change), pas à chaque touche.
+    const alreadyTyping = charMpTypingTimeout && charMpTypingState.roomId === roomId && charMpTypingState.label === label;
+    if(charMpTypingState.roomId && charMpTypingState.roomId !== roomId) {
+        socket.emit('char_dm_typing_stop', { roomId: charMpTypingState.roomId, label: charMpTypingState.label });
+    }
     charMpTypingState = { roomId, label };
-    socket.emit('char_dm_typing_start', { roomId, label });
+    if(!alreadyTyping) socket.emit('char_dm_typing_start', { roomId, label });
     if(charMpTypingTimeout) clearTimeout(charMpTypingTimeout);
     charMpTypingTimeout = setTimeout(() => {
         socket.emit('char_dm_typing_stop', { roomId, label });
@@ -2645,14 +2734,14 @@ function renderGroupedCharMessages(containerId, messages, myCharId, scrollMode =
         block.className = `cmp-block ${group.isSelf ? 'cmp-block-self' : 'cmp-block-other'}`;
         block.innerHTML = group.isSelf
             ? `
-                <div class="cmp-block-body" style="--sender-color:${group.senderColor};">
+                <div class="cmp-block-body" style="--sender-color:${escapeHtml(safeCss(group.senderColor, 'var(--accent)'))};">
                     <div class="cmp-block-head">${escapeHtml(group.senderName)}</div>
                     <div class="cmp-block-stack"></div>
                 </div>
-                <img src="${group.senderAvatar}" class="cmp-block-avatar" title="${escapeHtml(group.senderName)}" onerror="this.style.opacity=0">`
+                <img src="${escapeHtml(group.senderAvatar)}" class="cmp-block-avatar" title="${escapeHtml(group.senderName)}" onerror="this.style.opacity=0">`
             : `
-                <img src="${group.senderAvatar}" class="cmp-block-avatar" title="${escapeHtml(group.senderName)}" onerror="this.style.opacity=0">
-                <div class="cmp-block-body" style="--sender-color:${group.senderColor};">
+                <img src="${escapeHtml(group.senderAvatar)}" class="cmp-block-avatar" title="${escapeHtml(group.senderName)}" onerror="this.style.opacity=0">
+                <div class="cmp-block-body" style="--sender-color:${escapeHtml(safeCss(group.senderColor, 'var(--accent)'))};">
                     <div class="cmp-block-head">${escapeHtml(group.senderName)}</div>
                     <div class="cmp-block-stack"></div>
                 </div>`;
@@ -2755,10 +2844,10 @@ function renderCharMpSidebar() {
         groupEl.className = 'char-mp-group';
         groupEl.innerHTML = `
             <div class="char-mp-group-header">
-                <img src="${myChar.avatar || ''}" class="char-mp-group-avatar" onerror="this.style.opacity=0">
+                <img src="${escapeHtml(myChar.avatar || '')}" class="char-mp-group-avatar" onerror="this.style.opacity=0">
                 <div class="char-mp-group-info">
-                    <span class="char-mp-group-name" style="color:${myChar.color || 'white'};">${myChar.name}</span>
-                    <span class="char-mp-group-role">${myChar.role || ''}</span>
+                    <span class="char-mp-group-name" style="color:${escapeHtml(safeCss(myChar.color, 'white'))};">${escapeHtml(myChar.name)}</span>
+                    <span class="char-mp-group-role">${escapeHtml(myChar.role || '')}</span>
                 </div>
             </div>`;
         const convList = document.createElement('div');
@@ -2769,10 +2858,10 @@ function renderCharMpSidebar() {
             item.className = `char-mp-conv-item${isActive ? ' active' : ''}${conv.unread ? ' unread' : ''}`;
             item.onclick = () => openCharMpConvo(conv.key);
             item.innerHTML = `
-                <img src="${conv.otherChar.avatar || ''}" class="char-mp-conv-avatar" onerror="this.style.opacity=0">
+                <img src="${escapeHtml(conv.otherChar.avatar || '')}" class="char-mp-conv-avatar" onerror="this.style.opacity=0">
                 <div class="char-mp-conv-info">
-                    <div class="char-mp-conv-name" style="color:${conv.otherChar.color || 'var(--text-normal)'};">${conv.otherChar.name || 'Inconnu'}</div>
-                    <div class="char-mp-conv-last">${conv.lastContent ? (conv.lastContent.length > 40 ? `${conv.lastContent.slice(0, 40)}…` : conv.lastContent) : ''}</div>
+                    <div class="char-mp-conv-name" style="color:${escapeHtml(safeCss(conv.otherChar.color, 'var(--text-normal)'))};">${escapeHtml(conv.otherChar.name || 'Inconnu')}</div>
+                    <div class="char-mp-conv-last">${conv.lastContent ? escapeHtml(String(conv.lastContent).length > 40 ? `${String(conv.lastContent).slice(0, 40)}…` : conv.lastContent) : ''}</div>
                 </div>
                 ${conv.unread ? '<span class="char-mp-unread-dot"></span>' : ''}`;
             convList.appendChild(item);
@@ -2797,9 +2886,9 @@ function renderArchivedCharMpList() {
         wrap.className = 'char-mp-group';
         wrap.innerHTML = `
             <div class="char-mp-group-header">
-                <img src="${myChar.avatar || ''}" class="char-mp-group-avatar" onerror="this.style.opacity=0">
+                <img src="${escapeHtml(myChar.avatar || '')}" class="char-mp-group-avatar" onerror="this.style.opacity=0">
                 <div class="char-mp-group-info">
-                    <span class="char-mp-group-name" style="color:${myChar.color || 'white'};">${myChar.name}</span>
+                    <span class="char-mp-group-name" style="color:${escapeHtml(safeCss(myChar.color, 'white'))};">${escapeHtml(myChar.name)}</span>
                     <span class="char-mp-group-role">Archives</span>
                 </div>
             </div>`;
@@ -2811,10 +2900,10 @@ function renderArchivedCharMpList() {
             item.className = `char-mp-conv-item char-mp-archive-item${charMpArchiveCurrentKey === conv.key ? ' active' : ''}`;
             item.onclick = () => openArchivedCharMpConvo(conv.key);
             item.innerHTML = `
-                <img src="${conv.otherChar.avatar || ''}" class="char-mp-conv-avatar" onerror="this.style.opacity=0">
+                <img src="${escapeHtml(conv.otherChar.avatar || '')}" class="char-mp-conv-avatar" onerror="this.style.opacity=0">
                 <div class="char-mp-conv-info">
-                    <div class="char-mp-conv-name" style="color:${conv.otherChar.color || 'var(--text-normal)'};">${conv.otherChar.name || 'Inconnu'}</div>
-                    <div class="char-mp-conv-last">${conv.lastContent ? (conv.lastContent.length > 40 ? `${conv.lastContent.slice(0, 40)}…` : conv.lastContent) : ''}</div>
+                    <div class="char-mp-conv-name" style="color:${escapeHtml(safeCss(conv.otherChar.color, 'var(--text-normal)'))};">${escapeHtml(conv.otherChar.name || 'Inconnu')}</div>
+                    <div class="char-mp-conv-last">${conv.lastContent ? escapeHtml(String(conv.lastContent).length > 40 ? `${String(conv.lastContent).slice(0, 40)}…` : conv.lastContent) : ''}</div>
                 </div>`;
             convList.appendChild(item);
         });
@@ -3114,7 +3203,7 @@ socket.on('char_dm_archived', ({ senderCharId, targetCharId }) => {
 // ── Modale nouvelle conversation ──
 function openNewConvModal() {
     const sel = document.getElementById('newConvMySender');
-    if(sel) sel.innerHTML = myCharacters.map(c=>`<option value="${c._id}">${c.name}</option>`).join('') || '<option value="">— aucun —</option>';
+    if(sel) sel.innerHTML = myCharacters.map(c=>`<option value="${escapeHtml(c._id)}">${escapeHtml(c.name)}</option>`).join('') || '<option value="">— aucun —</option>';
     const inp = document.getElementById('newConvSearch'); if(inp) inp.value='';
     hideCharMpResults();
     document.getElementById('new-conv-modal').classList.remove('hidden');
@@ -3129,14 +3218,14 @@ function hideCharMpResults() { const r=document.getElementById('newConvResults')
 
 socket.on('chars_search_results', (results) => {
     const box = document.getElementById('newConvResults'); if(!box) return;
-    const filtered = results.filter(c => !myCharacters.some(mc=>mc._id===c._id));
+    const filtered = (Array.isArray(results) ? results : []).filter(c => !myCharacters.some(mc=>mc._id===c._id));
     if(!filtered.length) { box.innerHTML='<div class="char-mp-search-item" style="color:var(--text-muted);font-style:italic;padding:10px;">Aucun résultat</div>'; box.classList.remove('hidden'); return; }
     box.innerHTML = filtered.map(c=>`
-        <div class="char-mp-search-item" onclick="startNewCharMpConvoFromModal('${c._id}','${(c.name||'').replace(/'/g,"\\'")}','${c.avatar||''}','${c.color||''}','${c.role||''}','${c.ownerId||''}','${c.ownerUsername||''}')">
-            <img src="${c.avatar||''}" class="char-mp-search-avatar" onerror="this.style.opacity=0">
+        <div class="char-mp-search-item" onclick="startNewCharMpConvoFromModal('${escJsArg(c._id)}','${escJsArg(c.name||'')}','${escJsArg(c.avatar||'')}','${escJsArg(c.color||'')}','${escJsArg(c.role||'')}','${escJsArg(c.ownerId||'')}','${escJsArg(c.ownerUsername||'')}')">
+            <img src="${escapeHtml(c.avatar||'')}" class="char-mp-search-avatar" onerror="this.style.opacity=0">
             <div>
-                <div style="font-weight:700;font-size:0.85rem;color:${c.color||'white'};">${c.name}</div>
-                <div style="font-size:0.7rem;color:var(--text-muted);">${c.role||''} · ${c.ownerUsername||''}</div>
+                <div style="font-weight:700;font-size:0.85rem;color:${escapeHtml(safeCss(c.color, 'white'))};">${escapeHtml(c.name)}</div>
+                <div style="font-size:0.7rem;color:var(--text-muted);">${escapeHtml(c.role||'')} · ${escapeHtml(c.ownerUsername||'')}</div>
             </div>
         </div>`).join('');
     box.classList.remove('hidden');
@@ -3160,7 +3249,7 @@ function startNewCharMpConvoFromModal(othId, othName, othAvatar, othColor, othRo
 function openCharDmModal(targetChar) {
     charDmTarget = targetChar;
     const sel = document.getElementById('charDmSenderSelect');
-    if(sel) sel.innerHTML = myCharacters.map(c=>`<option value="${c._id}">${c.name}</option>`).join('');
+    if(sel) sel.innerHTML = myCharacters.map(c=>`<option value="${escapeHtml(c._id)}">${escapeHtml(c.name)}</option>`).join('');
     document.getElementById('charDmTargetAvatar').src = targetChar.avatar||'';
     document.getElementById('charDmTargetName').textContent = targetChar.name;
     loadCharDmHistory();
@@ -3205,11 +3294,11 @@ function initCharMpView() { bindCharMpInputs(); loadMyCharConvos(); renderCharMp
 
 
 socket.on('followers_list_data', (followers) => {
-    const listDiv = document.getElementById('followers-list-container'); listDiv.innerHTML = "";
-    if(followers.length === 0) listDiv.innerHTML = "<div style='padding:10px; color:#aaa;'>Aucun abonné.</div>";
-    followers.forEach(f => {
-        listDiv.innerHTML += `<div style="display:flex; align-items:center; padding:8px; border-bottom:1px solid #333;"><img src="${f.avatar}" style="width:30px; height:30px; border-radius:50%; margin-right:10px;"><div><div style="font-weight:bold;">${f.name}</div><div style="font-size:0.8em; color:#aaa;">${f.role}</div></div></div>`;
-    });
+    const listDiv = document.getElementById('followers-list-container'); if(!listDiv) return;
+    const list = Array.isArray(followers) ? followers : [];
+    listDiv.innerHTML = list.length === 0
+        ? "<div style='padding:10px; color:#aaa;'>Aucun abonné.</div>"
+        : list.map(f => `<div style="display:flex; align-items:center; padding:8px; border-bottom:1px solid #333;"><img src="${escapeHtml(f.avatar)}" style="width:30px; height:30px; border-radius:50%; margin-right:10px;"><div><div style="font-weight:bold;">${escapeHtml(f.name)}</div><div style="font-size:0.8em; color:#aaa;">${escapeHtml(f.role)}</div></div></div>`).join('');
     document.getElementById('followers-modal').classList.remove('hidden');
 });
 
@@ -3219,7 +3308,7 @@ function setContext(type, data) {
     bar.className = 'visible';
     if(type === 'dm') bar.classList.add('dm-context'); else bar.classList.remove('dm-context');
     document.getElementById('txtInput').focus();
-    if (type === 'reply') { document.getElementById('context-icon').innerHTML = '<i class="fa-solid fa-reply"></i>'; document.getElementById('context-text').innerHTML = `Répondre à <strong>${data.author}</strong>`; }
+    if (type === 'reply') { document.getElementById('context-icon').innerHTML = '<i class="fa-solid fa-reply"></i>'; document.getElementById('context-text').innerHTML = `Répondre à <strong>${escapeHtml(data.author)}</strong>`; }
     else if (type === 'edit') { document.getElementById('context-icon').innerHTML = '<i class="fa-solid fa-pen"></i>'; document.getElementById('context-text').innerHTML = `Modifier message`; document.getElementById('txtInput').value = data.content; }
 }
 function cancelContext() { currentContext = null; document.getElementById('context-bar').className = 'hidden'; document.getElementById('txtInput').value = ""; }
@@ -3266,9 +3355,11 @@ socket.on('history_data', (data) => {
         total: Number(data?.total) || currentChatMessages.length
     };
     const splitId = firstUnreadMap[currentRoomId];
+    if(!container) return;
     container.innerHTML = "";
     lastMessageData = { author: null, time: 0 };
-    currentChatMessages.forEach(msg => { if(splitId && msg._id === splitId) container.innerHTML += `<div class="new-msg-separator">-- Nouveaux --</div>`; displayMessage(msg); });
+    // insertAdjacentHTML au lieu de innerHTML += (qui re-sérialisait tout le conteneur et cassait les lecteurs audio déjà créés).
+    currentChatMessages.forEach(msg => { if(splitId && msg._id === splitId) container.insertAdjacentHTML('beforeend', `<div class="new-msg-separator">-- Nouveaux --</div>`); displayMessage(msg); });
     if(firstUnreadMap[currentRoomId]) delete firstUnreadMap[currentRoomId];
     if(Number(data?.page) > 0) {
         requestAnimationFrame(() => { container.scrollTop = container.scrollHeight - previousHeight + previousTop; });
@@ -3298,7 +3389,7 @@ socket.on('message_updated', (data) => {
         target.content = data.newContent;
         target.edited = true;
     }
-    const el = document.getElementById(`content-${data.id}`); if(el) { el.innerHTML = formatText(data.newContent); const meta = el.closest('.msg-col-content').querySelector('.timestamp'); if(meta && !meta.textContent.includes('(modifié)')) meta.textContent += ' (modifié)'; }
+    const el = document.getElementById(`content-${data.id}`); if(el) { el.innerHTML = formatText(data.newContent); const meta = el.closest('.msg-col-content')?.querySelector('.timestamp'); if(meta && !meta.textContent.includes('(modifié)')) meta.textContent += ' (modifié)'; }
 });
 
 function formatText(text) { 
@@ -3306,11 +3397,20 @@ function formatText(text) {
     const sourceText = String(text);
     // Détecter les messages cryptés AVANT tout autre traitement
     if(sourceText.includes('[CRYPTO]')) {
-        return sourceText.replace(/\[CRYPTO\](.*?)\|(.*?)\[\/CRYPTO\]/g, (match, enc, glitch) => {
-            const safeEnc = escapeHtml(enc).replace(/"/g, '&quot;').replace(/'/g, '&#39;');
-            const safeGlitch = escapeHtml(glitch);
-            return `<div class="crypto-message"><span class="crypto-icon"><i class="fa-solid fa-lock"></i></span><span class="crypto-glitch">${safeGlitch}…</span><button class="crypto-unlock-btn" onclick="openDecryptModal(null,'${safeEnc}')"><i class="fa-solid fa-key"></i> Déchiffrer</button></div>`;
-        });
+        // Le texte hors balises CRYPTO était renvoyé brut (XSS) : on l'échappe désormais.
+        const cryptoRe = /\[CRYPTO\](.*?)\|(.*?)\[\/CRYPTO\]/g;
+        let out = '';
+        let last = 0;
+        let match;
+        while((match = cryptoRe.exec(sourceText)) !== null) {
+            out += escapeHtml(sourceText.slice(last, match.index));
+            const safeEnc = escJsArg(match[1]);
+            const safeGlitch = escapeHtml(match[2]);
+            out += `<div class="crypto-message"><span class="crypto-icon"><i class="fa-solid fa-lock"></i></span><span class="crypto-glitch">${safeGlitch}…</span><button class="crypto-unlock-btn" onclick="openDecryptModal(null,'${safeEnc}')"><i class="fa-solid fa-key"></i> Déchiffrer</button></div>`;
+            last = cryptoRe.lastIndex;
+        }
+        out += escapeHtml(sourceText.slice(last));
+        return out;
     }
     return escapeHtml(sourceText)
         .replace(/@([\wÀ-ÿ][\wÀ-ÿ'-]*(?: [\wÀ-ÿ][\wÀ-ÿ'-]*){0,2})(?=$|[^\wÀ-ÿ'-])/g, '<span class="mention">@$1</span>')
@@ -3318,7 +3418,7 @@ function formatText(text) {
         .replace(/\*(.*?)\*/g, '<i>$1</i>')
         .replace(/\|\|(.*?)\|\|/g, '<span class="spoiler" onclick="this.classList.toggle(\'revealed\')">$1</span>');
 }
-function getYoutubeId(url) { const match = url.match(/^.*(youtu.be\/|v\/|u\/\w\/|embed\/|watch\?v=|&v=)([^#&?]*).*/); return (match && match[2].length === 11) ? match[2] : null; }
+function getYoutubeId(url) { const match = String(url || '').match(/^.*(youtu.be\/|v\/|u\/\w\/|embed\/|watch\?v=|&v=)([^#&?]*).*/); return (match && match[2].length === 11) ? match[2] : null; }
 
 function createCustomAudioPlayer(src) {
     const wrapper = document.createElement('div'); wrapper.className = 'custom-audio-player';
@@ -3332,34 +3432,37 @@ function createCustomAudioPlayer(src) {
 }
 
 function displayMessage(msg, isDm = false) {
+    const messagesContainer = document.getElementById('messages');
+    if(!msg || !messagesContainer) return;
     const div = document.createElement('div'); div.className = 'message-container'; if(isDm) div.classList.add('dm-message'); div.id = `msg-${msg._id}`;
     let senderName, senderAvatar, senderColor, senderRole, canEdit = false, canDelete = false;
-    if (isDm) { senderName = msg.sender || msg.senderName; senderAvatar = `https://ui-avatars.com/api/?name=${senderName}&background=random&color=fff&size=64`; senderColor = "#dbdee1"; senderRole = "Utilisateur"; } 
-    else { senderName = msg.senderName; senderAvatar = msg.senderAvatar; senderColor = msg.senderColor; senderRole = msg.senderRole; canEdit = (msg.ownerId === PLAYER_ID); canDelete = (msg.ownerId === PLAYER_ID) || IS_ADMIN; }
+    if (isDm) { senderName = msg.sender || msg.senderName || ''; senderAvatar = `https://ui-avatars.com/api/?name=${encodeURIComponent(senderName)}&background=random&color=fff&size=64`; senderColor = "#dbdee1"; senderRole = "Utilisateur"; } 
+    else { senderName = msg.senderName || ''; senderAvatar = msg.senderAvatar; senderColor = msg.senderColor; senderRole = msg.senderRole; canEdit = (msg.ownerId === PLAYER_ID); canDelete = (msg.ownerId === PLAYER_ID) || IS_ADMIN; }
     if (!isDm && textMentionsCurrentUser(msg.content)) { div.classList.add('mentioned'); }
     const msgTime = new Date(msg.timestamp || Date.now()).getTime(); const timeDiff = msgTime - lastMessageData.time;
     const isGroup = (!isDm && !msg.replyTo && senderName === lastMessageData.author && timeDiff < 120000 && msg.type !== 'image' && msg.type !== 'video'); 
-    if (isGroup) { div.classList.add('msg-group-followup'); const stamp = document.createElement('span'); stamp.className = 'group-timestamp'; stamp.innerText = msg.date.substring(0, 5); div.appendChild(stamp); } 
+    if (isGroup) { div.classList.add('msg-group-followup'); const stamp = document.createElement('span'); stamp.className = 'group-timestamp'; stamp.innerText = String(msg.date || '').substring(0, 5); div.appendChild(stamp); } 
     else { lastMessageData = { author: senderName, time: msgTime }; }
     let actionsHTML = "";
     if (!isDm) {
-         actionsHTML += `<div class="msg-actions"><button class="action-btn" onclick="triggerReply('${msg._id}', '${senderName.replace(/'/g, "\\'")}', '${(msg.type==='text'?msg.content:'Média').replace(/'/g, "\\'")}')" title="Répondre"><i class="fa-solid fa-reply"></i></button>`;
-         if (msg.type === 'text' && canEdit) actionsHTML += `<button class="action-btn" onclick="triggerEdit('${msg._id}', '${msg.content.replace(/'/g, "\\'")}')" title="Modifier"><i class="fa-solid fa-pen"></i></button>`;
-         if (canDelete) actionsHTML += `<button class="action-btn" onclick="triggerDelete('${msg._id}')"><i class="fa-solid fa-trash"></i></button>`;
+         const safeMsgId = escJsArg(msg._id);
+         actionsHTML += `<div class="msg-actions"><button class="action-btn" onclick="triggerReply('${safeMsgId}', '${escJsArg(senderName)}', '${escJsArg(msg.type==='text'?(msg.content || ''):'Média')}')" title="Répondre"><i class="fa-solid fa-reply"></i></button>`;
+         if (msg.type === 'text' && canEdit) actionsHTML += `<button class="action-btn" onclick="triggerEdit('${safeMsgId}', '${escJsArg(msg.content || '')}')" title="Modifier"><i class="fa-solid fa-pen"></i></button>`;
+         if (canDelete) actionsHTML += `<button class="action-btn" onclick="triggerDelete('${safeMsgId}')"><i class="fa-solid fa-trash"></i></button>`;
          actionsHTML += `</div>`;
     }
     let contentHTML = "";
-    if (msg.type === "image") contentHTML = `<img src="${msg.content}" class="chat-image" onclick="event.stopPropagation(); openMediaLightbox('${String(msg.content).replace(/'/g, "\\'")}', 'Image du message')">`;
-    else if (msg.type === "video") { const ytId = getYoutubeId(msg.content); if (ytId) contentHTML = `<iframe class="video-frame" src="https://www.youtube.com/embed/${ytId}" allowfullscreen></iframe>`; else contentHTML = `<video class="video-direct" controls><source src="${msg.content}"></video>`; } 
+    if (msg.type === "image") contentHTML = `<img src="${escapeHtml(msg.content)}" class="chat-image" onclick="event.stopPropagation(); openMediaLightbox('${escJsArg(msg.content)}', 'Image du message')">`;
+    else if (msg.type === "video") { const ytId = getYoutubeId(msg.content); if (ytId) contentHTML = `<iframe class="video-frame" src="https://www.youtube.com/embed/${encodeURIComponent(ytId)}" allowfullscreen></iframe>`; else contentHTML = `<video class="video-direct" controls><source src="${escapeHtml(msg.content)}"></video>`; } 
     else if (msg.type === "audio") { contentHTML = `<div id="audio-placeholder-${msg._id}"></div>`; }
     else contentHTML = `<div class="text-body" id="content-${msg._id}">${formatText(msg.content)}</div>`;
     const editedTag = (msg.edited && msg.type === 'text') ? '<span class="timestamp" style="font-size:0.65rem">(modifié)</span>' : '';
-    const avatarClick = isDm ? "" : `onclick="openProfile('${senderName.replace(/'/g, "\\'")}')"`;
+    const avatarClick = isDm ? "" : `onclick="openProfile('${escJsArg(senderName)}')"`;
     if(isDm) {
         const isOwnDm = senderName === USERNAME;
         div.innerHTML = `
             <div class="dm-bubble-row ${isOwnDm ? 'dm-self' : 'dm-other'}">
-                <img src="${senderAvatar}" class="dm-bubble-avatar" alt="${escapeHtml(senderName)}">
+                <img src="${escapeHtml(senderAvatar)}" class="dm-bubble-avatar" alt="${escapeHtml(senderName)}">
                 <div class="dm-bubble-stack">
                     <div class="dm-bubble-meta">
                         <strong>${escapeHtml(senderName)}</strong>
@@ -3368,25 +3471,25 @@ function displayMessage(msg, isDm = false) {
                     <div class="dm-bubble-card">${contentHTML}${editedTag}</div>
                 </div>
             </div>`;
-        document.getElementById('messages').appendChild(div);
+        messagesContainer.appendChild(div);
         if (msg.type === 'audio') {
-            const placeholder = document.getElementById(`audio-placeholder-${msg._id}`);
+            const placeholder = div.querySelector('[id^="audio-placeholder-"]');
             if(placeholder) placeholder.replaceWith(createCustomAudioPlayer(msg.content));
         }
         return;
     }
     let replyHTML = "";
-    if (msg.replyTo && msg.replyTo.author) { replyHTML = `<div class="reply-context-line"><div class="reply-spine"></div><span style="font-weight:600; cursor:pointer;">@${msg.replyTo.author}</span> <span style="font-style:italic; opacity:0.8;">${msg.replyTo.content}</span></div>`; }
+    if (msg.replyTo && msg.replyTo.author) { replyHTML = `<div class="reply-context-line"><div class="reply-spine"></div><span style="font-weight:600; cursor:pointer;">@${escapeHtml(msg.replyTo.author)}</span> <span style="font-style:italic; opacity:0.8;">${escapeHtml(msg.replyTo.content || '')}</span></div>`; }
     let innerHTML = ""; if(replyHTML) innerHTML += replyHTML; innerHTML += `<div style="display:flex; width:100%;"><div class="msg-col-avatar">`;
-    if(!isGroup) { innerHTML += `<img src="${senderAvatar}" class="avatar-img" ${avatarClick}>`; }
+    if(!isGroup) { innerHTML += `<img src="${escapeHtml(senderAvatar)}" class="avatar-img" ${avatarClick}>`; }
     innerHTML += `</div><div class="msg-col-content">`;
     if(!isGroup) { 
-        const partyBadgeHTML = (!isDm && msg.partyName && msg.partyLogo) ? `<span class="party-badge"><img src="${msg.partyLogo}" class="party-logo"> ${msg.partyName}</span>` : '';
-        innerHTML += `<div class="msg-header"><span class="char-name" style="color:${senderColor}" ${avatarClick}>${senderName}</span>${partyBadgeHTML}${senderRole ? `<span class="char-role">${senderRole}</span>` : ''}<span class="timestamp">${msg.date}</span></div>`; 
+        const partyBadgeHTML = (!isDm && msg.partyName && msg.partyLogo) ? `<span class="party-badge"><img src="${escapeHtml(msg.partyLogo)}" class="party-logo"> ${escapeHtml(msg.partyName)}</span>` : '';
+        innerHTML += `<div class="msg-header"><span class="char-name" style="color:${escapeHtml(safeCss(senderColor))}" ${avatarClick}>${escapeHtml(senderName)}</span>${partyBadgeHTML}${senderRole ? `<span class="char-role">${escapeHtml(senderRole)}</span>` : ''}<span class="timestamp">${escapeHtml(msg.date || '')}</span></div>`; 
     }
     innerHTML += contentHTML + editedTag + `</div>${actionsHTML}</div>`; div.innerHTML = innerHTML;
-    document.getElementById('messages').appendChild(div);
-    if (msg.type === 'audio') { const placeholder = document.getElementById(`audio-placeholder-${msg._id}`); if(placeholder) placeholder.replaceWith(createCustomAudioPlayer(msg.content)); }
+    messagesContainer.appendChild(div);
+    if (msg.type === 'audio') { const placeholder = div.querySelector('[id^="audio-placeholder-"]'); if(placeholder) placeholder.replaceWith(createCustomAudioPlayer(msg.content)); }
 }
 
 function scrollToBottom(force = false) {
@@ -3462,7 +3565,7 @@ function renderPollUI() {
     const container = document.getElementById('pollOptions'); container.innerHTML = '';
     pollOptions.forEach((opt, idx) => {
         const div = document.createElement('div'); div.style.marginBottom = '8px';
-        div.innerHTML = `<input type="text" placeholder="Option ${idx + 1}..." value="${opt}" onchange="pollOptions[${idx}] = this.value;" style="width:100%; background:#383a40; border:none; color:white; padding:8px; border-radius:4px; font-family:inherit;">`;
+        div.innerHTML = `<input type="text" placeholder="Option ${idx + 1}..." value="${escapeHtml(opt)}" onchange="pollOptions[${idx}] = this.value;" style="width:100%; background:#383a40; border:none; color:white; padding:8px; border-radius:4px; font-family:inherit;">`;
         container.appendChild(div);
     });
 }
@@ -3510,18 +3613,18 @@ function buildQuotedPostMarkup(post, options = {}) {
     if(post._id) quotedPostSnapshotCache.set(String(post._id), post);
     const { preview = false, nested = false } = options;
     const author = getQuotedPostDisplayAuthor(post);
-    const safeId = String(post._id || '').replace(/'/g, "\\'");
+    const safeId = post._id ? escJsArg(post._id) : '';
     let mediaHtml = '';
     if(post.mediaUrl) {
         if(post.mediaType === 'video' || String(post.mediaUrl).includes('/video/upload')) {
             const ytId = getYoutubeId(post.mediaUrl);
             mediaHtml = ytId
-                ? `<iframe class="quoted-post-media" src="https://www.youtube.com/embed/${ytId}" frameborder="0" allowfullscreen></iframe>`
-                : `<video class="quoted-post-media" controls src="${post.mediaUrl}"></video>`;
+                ? `<iframe class="quoted-post-media" src="https://www.youtube.com/embed/${encodeURIComponent(ytId)}" frameborder="0" allowfullscreen></iframe>`
+                : `<video class="quoted-post-media" controls src="${escapeHtml(post.mediaUrl)}"></video>`;
         } else if(post.mediaType === 'audio') {
-            mediaHtml = `<audio class="quoted-post-audio" controls src="${post.mediaUrl}"></audio>`;
+            mediaHtml = `<audio class="quoted-post-audio" controls src="${escapeHtml(post.mediaUrl)}"></audio>`;
         } else {
-            mediaHtml = `<img src="${post.mediaUrl}" class="quoted-post-media" alt="media post cité" onclick="event.stopPropagation(); openMediaLightbox('${String(post.mediaUrl).replace(/'/g, "\\'")}', 'Image du post cité')">`;
+            mediaHtml = `<img src="${escapeHtml(post.mediaUrl)}" class="quoted-post-media" alt="media post cité" onclick="event.stopPropagation(); openMediaLightbox('${escJsArg(post.mediaUrl)}', 'Image du post cité')">`;
         }
     }
     const badges = [
@@ -3530,7 +3633,7 @@ function buildQuotedPostMarkup(post, options = {}) {
     ].filter(Boolean).join('');
     const nestedQuote = !nested && post.quotedPost ? buildQuotedPostMarkup(post.quotedPost, { nested: true }) : '';
     const authorLine = author.name
-        ? `<div class="quoted-post-author" style="color:${author.color}">${escapeHtml(author.name)}${post.partyName && post.partyLogo && !author.anonymous ? `<span class="party-badge"><img src="${post.partyLogo}" class="party-logo"> ${escapeHtml(post.partyName)}</span>` : ''}</div>`
+        ? `<div class="quoted-post-author" style="color:${escapeHtml(safeCss(author.color, 'white'))}">${escapeHtml(author.name)}${post.partyName && post.partyLogo && !author.anonymous ? `<span class="party-badge"><img src="${escapeHtml(post.partyLogo)}" class="party-logo"> ${escapeHtml(post.partyName)}</span>` : ''}</div>`
         : '';
     const roleLine = author.role ? `<div class="quoted-post-role">${escapeHtml(author.role)}</div>` : '';
     const hasVisibleHeader = !!(author.avatar || authorLine || roleLine || post.date);
@@ -3539,7 +3642,7 @@ function buildQuotedPostMarkup(post, options = {}) {
     return `
         <div class="quoted-post-card${preview ? ' quoted-post-card-preview' : ''}${nested ? ' quoted-post-card-nested' : ''}" ${safeId ? `onclick="event.stopPropagation(); openQuotedPost('${safeId}')"` : ''}>
             <div class="quoted-post-head">
-                <img src="${author.avatar}" class="quoted-post-avatar" onerror="this.style.opacity=0">
+                <img src="${escapeHtml(author.avatar)}" class="quoted-post-avatar" onerror="this.style.opacity=0">
                 <div class="quoted-post-meta">
                     ${authorLine}
                     ${roleLine}
@@ -3821,7 +3924,7 @@ function openPostDetail(id, fallbackPost = null) {
         if(!txt && !mediaUrl) return;
         if(!currentFeedCharId) return alert("Sélectionnez un perso (Feed).");
         const char = myCharacters.find(c => c._id === currentFeedCharId);
-        
+        if(!char) return alert("Perso invalide.");
         socket.emit('post_comment', { 
             postId: id, 
             comment: { authorCharId: char._id, authorName: char.name, authorAvatar: char.avatar, content: txt, mediaUrl, mediaType, date: new Date().toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'}), ownerId: PLAYER_ID } 
@@ -3835,9 +3938,9 @@ function stageCommentMedia(input, forcedType) {
     let type = forcedType || (file.type.startsWith('image') ? 'image' : 'video');
     pendingCommentAttachment = { files: input.files, type };
     document.getElementById('comment-staging').classList.remove('hidden');
-    document.getElementById('comment-staging').innerHTML = `<span class="staging-info">${type} prêt</span> <button class="btn-clear-stage" onclick="clearCommentStaging()">X</button>`;
+    document.getElementById('comment-staging').innerHTML = `<span class="staging-info">${escapeHtml(type)} prêt</span> <button class="btn-clear-stage" onclick="clearCommentStaging()">X</button>`;
 }
-function clearCommentStaging() { pendingCommentAttachment = null; document.getElementById('comment-staging').classList.add('hidden'); document.getElementById('comment-file-input').value = ""; }
+function clearCommentStaging() { pendingCommentAttachment = null; document.getElementById('comment-staging')?.classList.add('hidden'); const fileInput = document.getElementById('comment-file-input'); if(fileInput) fileInput.value = ""; }
 function deleteComment(postId, commentId) { if(confirm("Supprimer ?")) socket.emit('delete_comment', { postId, commentId, ownerId: PLAYER_ID }); }
 
 socket.on('feed_data', (posts) => {
@@ -3885,7 +3988,7 @@ socket.on('post_updated', (post) => {
         refreshFeedProfileDatalist();
         renderFeedStream();
     }
-    if(currentDetailPostId === post._id) {
+    if(currentDetailPostId != null && String(currentDetailPostId) === String(post._id)) {
         document.getElementById('post-detail-comments-list').innerHTML = generateCommentsHTML(post.comments, post._id);
         const likeBtn = document.querySelector('#post-detail-content .action-item'); if(likeBtn) likeBtn.innerHTML = `<i class="fa-solid fa-heart"></i> ${getPostLikeCountLabel(post)}`;
     }
@@ -3902,7 +4005,7 @@ socket.on('post_deleted', (id) => {
     renderFeedStream();
     renderPresseStream();
     if(currentView === 'accueil') renderAccueil();
-    if(currentDetailPostId === id) closePostDetail();
+    if(currentDetailPostId != null && String(currentDetailPostId) === String(id)) closePostDetail();
     if(currentArticleFullscreenId === String(id)) closeArticleFullscreen();
     buildAdminConsoleOverview();
 });
@@ -3912,20 +4015,24 @@ function generateCommentsHTML(comments, postId) {
     if(!comments || comments.length === 0) return '<div class="comment-empty"><i class="fa-regular fa-comment"></i><p>Aucun commentaire pour l\'instant…</p></div>';
     let html = "";
     comments.forEach(c => {
-        const delBtn = IS_ADMIN ? `<button class="comment-del-btn" onclick="deleteComment('${postId}', '${c.id}')"><i class="fa-solid fa-trash"></i></button>` : "";
+        if(!c) return;
+        const delBtn = IS_ADMIN ? `<button class="comment-del-btn" onclick="deleteComment('${escJsArg(postId)}', '${escJsArg(c.id)}')"><i class="fa-solid fa-trash"></i></button>` : "";
         let mediaHtml = "";
         if(c.mediaUrl) {
-            if(c.mediaType === 'image') mediaHtml = `<img src="${c.mediaUrl}" class="comment-media" onclick="event.stopPropagation(); openMediaLightbox('${String(c.mediaUrl).replace(/'/g, "\\'")}', 'Image du commentaire')">`;
-            if(c.mediaType === 'video') mediaHtml = `<video src="${c.mediaUrl}" controls class="comment-media"></video>`;
-            if(c.mediaType === 'audio') mediaHtml = `<audio src="${c.mediaUrl}" controls style="width:100%; margin-top:5px;"></audio>`;
+            if(c.mediaType === 'image') mediaHtml = `<img src="${escapeHtml(c.mediaUrl)}" class="comment-media" onclick="event.stopPropagation(); openMediaLightbox('${escJsArg(c.mediaUrl)}', 'Image du commentaire')">`;
+            if(c.mediaType === 'video') mediaHtml = `<video src="${escapeHtml(c.mediaUrl)}" controls class="comment-media"></video>`;
+            if(c.mediaType === 'audio') mediaHtml = `<audio src="${escapeHtml(c.mediaUrl)}" controls style="width:100%; margin-top:5px;"></audio>`;
         }
-        html += `<div class="comment-item"><img src="${c.authorAvatar}" class="comment-avatar" onclick="openProfile('${c.authorName.replace(/'/g, "\\'")}')"><div class="comment-bubble"><div class="comment-meta"><span class="comment-author">${c.authorName}</span><span class="comment-time">${c.date}</span>${delBtn}</div><div class="comment-text">${formatText(c.content)}${mediaHtml}</div></div></div>`;
+        html += `<div class="comment-item"><img src="${escapeHtml(c.authorAvatar)}" class="comment-avatar" onclick="openProfile('${escJsArg(c.authorName || '')}')"><div class="comment-bubble"><div class="comment-meta"><span class="comment-author">${escapeHtml(c.authorName)}</span><span class="comment-time">${escapeHtml(c.date)}</span>${delBtn}</div><div class="comment-text">${formatText(c.content)}${mediaHtml}</div></div></div>`;
     });
     return html;
 }
 
 function createPostElement(post) {
     const div = document.createElement('div'); div.className = 'post-card'; div.id = `post-${post._id}`;
+    if(!Array.isArray(post.likes)) post.likes = [];
+    if(!Array.isArray(post.comments)) post.comments = [];
+    const safePostId = escJsArg(post._id);
     
     // NOUVEAU : MODE JOURNALISTE
     const isJournalistMode = post.content && (post.content.length > 300 || post.isBreakingNews);
@@ -3934,12 +4041,12 @@ function createPostElement(post) {
     if(post.isAnonymous) div.classList.add('post-anonymous');
     if(isJournalistMode) div.classList.add('post-article');
     
-    const lastVisit = parseInt(localStorage.getItem('last_feed_visit') || '0');
+    const lastVisit = parseInt(localStorage.getItem('last_feed_visit') || '0', 10) || 0;
     if (new Date(post.timestamp).getTime() > lastVisit && currentView === 'feed') div.classList.add('post-highlight');
     
     const isLiked = post.likes.includes(currentFeedCharId); 
-    const delBtn = (IS_ADMIN || post.ownerId === PLAYER_ID) ? `<button class="action-item" style="position:absolute; top:16px; right:16px; color:#da373c;" onclick="event.stopPropagation(); deletePost('${post._id}')"><i class="fa-solid fa-trash"></i></button>` : '';
-    const editBtn = post.ownerId === PLAYER_ID ? `<button class="action-item" onclick="event.stopPropagation(); startPostEdit('${post._id}')"><i class="fa-solid fa-pen"></i> Modifier</button>` : '';
+    const delBtn = (IS_ADMIN || post.ownerId === PLAYER_ID) ? `<button class="action-item" style="position:absolute; top:16px; right:16px; color:#da373c;" onclick="event.stopPropagation(); deletePost('${safePostId}')"><i class="fa-solid fa-trash"></i></button>` : '';
+    const editBtn = post.ownerId === PLAYER_ID ? `<button class="action-item" onclick="event.stopPropagation(); startPostEdit('${safePostId}')"><i class="fa-solid fa-pen"></i> Modifier</button>` : '';
     const badges = [
         post.authorIsOfficial ? '<span class="post-smart-badge official"><i class="fa-solid fa-building-columns"></i> Officiel</span>' : '',
         post.isSponsored ? `<span class="post-smart-badge sponsored"><i class="fa-solid fa-badge-dollar"></i> ${escapeHtml(post.linkedCompanyName || 'Pub')}</span>` : '',
@@ -3950,14 +4057,14 @@ function createPostElement(post) {
     let mediaHTML = "";
     let bannerHTML = "";
     if(post.mediaUrl) {
-        if(post.mediaType === 'video' || post.mediaUrl.includes('/video/upload')) {
+        if(post.mediaType === 'video' || String(post.mediaUrl).includes('/video/upload')) {
              const ytId = getYoutubeId(post.mediaUrl);
-             if(ytId) mediaHTML = `<iframe class="post-media" src="https://www.youtube.com/embed/${ytId}" frameborder="0" allowfullscreen></iframe>`;
-             else mediaHTML = `<video class="post-media" controls src="${post.mediaUrl}"></video>`;
-        } else if (post.mediaType === 'audio') { mediaHTML = `<audio controls src="${post.mediaUrl}" style="width:100%; margin-top:10px;"></audio>`; } 
+             if(ytId) mediaHTML = `<iframe class="post-media" src="https://www.youtube.com/embed/${encodeURIComponent(ytId)}" frameborder="0" allowfullscreen></iframe>`;
+             else mediaHTML = `<video class="post-media" controls src="${escapeHtml(post.mediaUrl)}"></video>`;
+        } else if (post.mediaType === 'audio') { mediaHTML = `<audio controls src="${escapeHtml(post.mediaUrl)}" style="width:100%; margin-top:10px;"></audio>`; } 
         else { 
-             if(isJournalistMode) bannerHTML = `<img src="${post.mediaUrl}" class="post-banner" onclick="event.stopPropagation(); openMediaLightbox('${String(post.mediaUrl).replace(/'/g, "\\'")}', 'Image de l\'article')">`;
-             else mediaHTML = `<img src="${post.mediaUrl}" class="post-media" onclick="event.stopPropagation(); openMediaLightbox('${String(post.mediaUrl).replace(/'/g, "\\'")}', 'Image du post')">`; 
+             if(isJournalistMode) bannerHTML = `<img src="${escapeHtml(post.mediaUrl)}" class="post-banner" onclick="event.stopPropagation(); openMediaLightbox('${escJsArg(post.mediaUrl)}', 'Image de l\'article')">`;
+             else mediaHTML = `<img src="${escapeHtml(post.mediaUrl)}" class="post-media" onclick="event.stopPropagation(); openMediaLightbox('${escJsArg(post.mediaUrl)}', 'Image du post')">`; 
         }
     }
     
@@ -3966,17 +4073,18 @@ function createPostElement(post) {
     
     let pollHTML = "";
     if(post.poll && post.poll.options && post.poll.options.length > 0) {
+        post.poll.options.forEach(opt => { if(opt && !Array.isArray(opt.voters)) opt.voters = []; });
         const totalVoters = post.poll.options.reduce((sum, opt) => sum + opt.voters.length, 0);
         const hasVoted = post.poll.options.some(opt => opt.voters.includes(currentFeedCharId));
-        pollHTML = `<div class="poll-container"><div class="poll-question"><i class="fa-solid fa-chart-column" style="margin-right:6px; color:var(--accent);"></i>${post.poll.question}</div>`;
+        pollHTML = `<div class="poll-container"><div class="poll-question"><i class="fa-solid fa-chart-column" style="margin-right:6px; color:var(--accent);"></i>${escapeHtml(post.poll.question)}</div>`;
         post.poll.options.forEach((opt, idx) => {
             const pct = totalVoters > 0 ? Math.round((opt.voters.length / totalVoters) * 100) : 0;
             const isVoted = opt.voters.includes(currentFeedCharId);
-            const adminPopup = IS_ADMIN ? `<div class="poll-admin-popup"><button class="poll-admin-popup-btn" onclick="event.stopPropagation(); adminInjectVote('${post._id}', ${idx}, 1)">+1 Vote</button><button class="poll-admin-popup-btn" onclick="event.stopPropagation(); adminInjectVote('${post._id}', ${idx}, 10)">+10 Votes</button><button class="poll-admin-popup-btn" onclick="event.stopPropagation(); adminInjectVote('${post._id}', ${idx}, 100)">+100 Votes</button></div>` : '';
+            const adminPopup = IS_ADMIN ? `<div class="poll-admin-popup"><button class="poll-admin-popup-btn" onclick="event.stopPropagation(); adminInjectVote('${safePostId}', ${idx}, 1)">+1 Vote</button><button class="poll-admin-popup-btn" onclick="event.stopPropagation(); adminInjectVote('${safePostId}', ${idx}, 10)">+10 Votes</button><button class="poll-admin-popup-btn" onclick="event.stopPropagation(); adminInjectVote('${safePostId}', ${idx}, 100)">+100 Votes</button></div>` : '';
             if(hasVoted) {
-                pollHTML += `<div class="poll-option poll-option-wrap"><div class="poll-results-bar ${isVoted ? 'poll-voted-bar' : ''}"><div class="poll-bar-fill" style="width:${pct}%"></div><div class="poll-result-text"><span>${isVoted ? '✓ ' : ''}${opt.text}</span><span><strong>${pct}%</strong> <span style="opacity:0.6">(${opt.voters.length})</span></span></div></div>${adminPopup}</div>`;
+                pollHTML += `<div class="poll-option poll-option-wrap"><div class="poll-results-bar ${isVoted ? 'poll-voted-bar' : ''}"><div class="poll-bar-fill" style="width:${pct}%"></div><div class="poll-result-text"><span>${isVoted ? '✓ ' : ''}${escapeHtml(opt.text)}</span><span><strong>${pct}%</strong> <span style="opacity:0.6">(${opt.voters.length})</span></span></div></div>${adminPopup}</div>`;
             } else {
-                pollHTML += `<div class="poll-option poll-option-wrap"><button class="poll-option-btn" onclick="event.stopPropagation(); votePoll('${post._id}', ${idx})">${opt.text}</button>${adminPopup}</div>`;
+                pollHTML += `<div class="poll-option poll-option-wrap"><button class="poll-option-btn" onclick="event.stopPropagation(); votePoll('${safePostId}', ${idx})">${escapeHtml(opt.text)}</button>${adminPopup}</div>`;
             }
         });
         pollHTML += `<div class="poll-total">${totalVoters} vote${totalVoters !== 1 ? 's' : ''}</div></div>`;
@@ -3984,20 +4092,20 @@ function createPostElement(post) {
     
     const bodyWrapperStart = isJournalistMode ? `<div class="post-article-body">` : ``;
     const bodyWrapperEnd = isJournalistMode ? `</div>` : ``;
-    const postContentHTML = post.content ? `<div class="post-content" onclick="openPostDetail('${post._id}')">${formatText(post.content)}</div>` : '';
+    const postContentHTML = post.content ? `<div class="post-content" onclick="openPostDetail('${safePostId}')">${formatText(post.content)}</div>` : '';
     const quotedPostHTML = post.quotedPost ? buildQuotedPostMarkup(post.quotedPost) : '';
 
     div.innerHTML = `
         ${bannerHTML}
         ${bodyWrapperStart}
             ${delBtn}
-            <div class="post-header" onclick="event.stopPropagation(); openProfile('${displayName.replace(/'/g, "\\'")}')">
-                <img src="${displayAvatar}" class="post-avatar">
+            <div class="post-header" onclick="event.stopPropagation(); openProfile('${escJsArg(displayName || '')}')">
+                <img src="${escapeHtml(displayAvatar)}" class="post-avatar">
                 <div class="post-meta">
-                    <div class="post-author">${displayName}${post.partyName && post.partyLogo && !post.isAnonymous ? `<span class="party-badge"><img src="${post.partyLogo}" class="party-logo"> ${post.partyName}</span>` : ''}</div>
-                    <div class="post-role">${displayRole}</div>
+                    <div class="post-author">${escapeHtml(displayName)}${post.partyName && post.partyLogo && !post.isAnonymous ? `<span class="party-badge"><img src="${escapeHtml(post.partyLogo)}" class="party-logo"> ${escapeHtml(post.partyName)}</span>` : ''}</div>
+                    <div class="post-role">${escapeHtml(displayRole)}</div>
                 </div>
-                <span class="post-date">${post.date}</span>
+                <span class="post-date">${escapeHtml(post.date)}</span>
             </div>
             ${badges ? `<div class="post-smart-badges">${badges}</div>` : ''}
             ${postContentHTML}
@@ -4005,11 +4113,11 @@ function createPostElement(post) {
             ${mediaHTML}
             ${pollHTML}
             <div class="post-actions">
-                <button class="action-item ${isLiked?'liked':''}" onclick="event.stopPropagation(); toggleLike('${post._id}')"><i class="fa-solid fa-heart"></i> ${getPostLikeCountLabel(post)}</button>
-                <button class="action-item" onclick="event.stopPropagation(); openPostDetail('${post._id}')"><i class="fa-solid fa-comment"></i> ${post.comments.length}</button>
-                <button class="action-item" onclick="event.stopPropagation(); prepareRepost('${post._id}')"><i class="fa-solid fa-retweet"></i> Repost</button>
+                <button class="action-item ${isLiked?'liked':''}" onclick="event.stopPropagation(); toggleLike('${safePostId}')"><i class="fa-solid fa-heart"></i> ${getPostLikeCountLabel(post)}</button>
+                <button class="action-item" onclick="event.stopPropagation(); openPostDetail('${safePostId}')"><i class="fa-solid fa-comment"></i> ${post.comments.length}</button>
+                <button class="action-item" onclick="event.stopPropagation(); prepareRepost('${safePostId}')"><i class="fa-solid fa-retweet"></i> Repost</button>
                 ${editBtn}
-                ${IS_ADMIN ? `<button class="action-item" onclick="event.stopPropagation(); openAdminStatsModal('${post._id}', '${getPostLikeCountLabel(post).replace(/'/g, "\\'")}')" title="Admin: modifier likes" style="color:var(--warning);"><i class="fa-solid fa-pen"></i></button>` : ''}
+                ${IS_ADMIN ? `<button class="action-item" onclick="event.stopPropagation(); openAdminStatsModal('${escJsArg(post._id)}', '${escJsArg(getPostLikeCountLabel(post))}')" title="Admin: modifier likes" style="color:var(--warning);"><i class="fa-solid fa-pen"></i></button>` : ''}
             </div>
         ${bodyWrapperEnd}
         <div class="comments-list hidden">${generateCommentsHTML(post.comments, post._id)}</div>`;
@@ -4444,7 +4552,8 @@ function renderArticleThemeChoices(containerId, themes, selectedTheme, editorId)
 function selectArticleTheme(containerId, editorId, themeName) {
     const container = document.getElementById(containerId);
     if(!container) return;
-    const themes = JSON.parse(container.dataset.themes || '[]');
+    let themes = [];
+    try { themes = JSON.parse(container.dataset.themes || '[]'); } catch (e) { themes = []; }
     const theme = themes.find(item => item.name === themeName) || DEFAULT_ARTICLE_THEME;
     setThemeStateForEditor(editorId, theme);
     renderArticleThemeChoices(containerId, themes, theme, editorId);
@@ -4779,7 +4888,7 @@ function initPresseComposerUX() {
     });
     const editor = getPresseEditor('presseContentEditor');
     if(editor) {
-        editor.addEventListener('input', () => updatePresseComposerUX());
+        editor.addEventListener('input', debounce(() => updatePresseComposerUX(), 150));
         editor.addEventListener('blur', () => syncArticleEditor('presseContentEditor'));
     }
     hydrateArticleThemeChoices('', 'presseContentEditor', DEFAULT_ARTICLE_THEME);
@@ -4789,7 +4898,9 @@ function initPresseComposerUX() {
 
 function updatePresseComposerUX() {
     const title = document.getElementById('presseTitle')?.value?.trim() || '';
-    const bodyHtml = syncArticleEditor('presseContentEditor');
+    // Ne réécrit plus l'innerHTML de l'éditeur à chaque frappe (perte de position du curseur) :
+    // la normalisation réelle se fait au blur / à la mise en forme / à la publication via syncArticleEditor().
+    const bodyHtml = sanitizeArticleHtml(getPresseEditor('presseContentEditor')?.innerHTML || '');
     const body = getPlainTextFromHtml(bodyHtml);
     const journal = document.getElementById('presseJournalName')?.value?.trim() || 'Journal non défini';
     const urgency = document.getElementById('presseUrgency')?.value || '';
@@ -4812,8 +4923,8 @@ function updatePresseComposerUX() {
     const urgencyLabel = urgency && URGENCY_CONFIG[urgency] ? URGENCY_CONFIG[urgency].label : 'Normal';
     const mediaHtml = mediaUrl
         ? (mediaUrl.match(/\.(mp4|webm|ogg)$/i) || mediaUrl.includes('/video/upload')
-            ? `<video src="${mediaUrl}" controls style="width:100%; border-radius:8px; margin:8px 0;"></video>`
-            : `<img src="${mediaUrl}" alt="preview" style="width:100%; border-radius:8px; margin:8px 0; max-height:220px; object-fit:cover;">`)
+            ? `<video src="${escapeHtml(mediaUrl)}" controls style="width:100%; border-radius:8px; margin:8px 0;"></video>`
+            : `<img src="${escapeHtml(mediaUrl)}" alt="preview" style="width:100%; border-radius:8px; margin:8px 0; max-height:220px; object-fit:cover;">`)
         : '';
 
     preview.innerHTML = `
@@ -4839,7 +4950,7 @@ async function previewPresseJournalLogo() {
     if(url) {
         const hidden = document.getElementById('presseJournalLogo');
         if(hidden) hidden.value = url;
-        if(preview) preview.innerHTML = `<img src="${url}" alt="logo journal">`;
+        if(preview) preview.innerHTML = `<img src="${escapeHtml(url)}" alt="logo journal">`;
         await hydrateArticleThemeChoices(url, 'presseContentEditor', currentPresseTheme || DEFAULT_ARTICLE_THEME);
     } else if(preview) {
         preview.innerHTML = '<i class="fa-solid fa-newspaper"></i>';
@@ -5021,9 +5132,9 @@ function buildArticleCardMarkup(post) {
     const liveBtn = !isForbiddenDossier && IS_ADMIN && post.isLiveNews ? `<button class="article-headline-btn article-live-toggle-btn" onclick="event.stopPropagation(); toggleArticleLiveNews('${post._id}', false)" title="Retirer du direct"><i class="fa-solid fa-tower-broadcast"></i> Retirer du direct</button>` : '';
 
     let bannerHTML = '';
-    if(post.mediaUrl && post.mediaType === 'image') bannerHTML = `<img src="${post.mediaUrl}" class="article-banner">`;
+    if(post.mediaUrl && post.mediaType === 'image') bannerHTML = `<img src="${escapeHtml(post.mediaUrl)}" class="article-banner">`;
 
-    const partyHTML = post.partyName && post.partyLogo ? `<span class="party-badge"><img src="${post.partyLogo}" class="party-logo"> ${post.partyName}</span>` : '';
+    const partyHTML = post.partyName && post.partyLogo ? `<span class="party-badge"><img src="${escapeHtml(post.partyLogo)}" class="party-logo"> ${escapeHtml(post.partyName)}</span>` : '';
 
     let urgencyHTML = '';
     if(post.urgencyLevel && URGENCY_CONFIG[post.urgencyLevel]) {
@@ -5032,7 +5143,7 @@ function buildArticleCardMarkup(post) {
     }
 
     const journalBlock = post.journalName
-        ? `<div class="article-journal-chip">${post.journalLogo ? `<img src="${post.journalLogo}" class="article-journal-logo" alt="logo">` : '<i class="fa-solid fa-newspaper"></i>'}<span>${escapeHtml(post.journalName)}</span></div>`
+        ? `<div class="article-journal-chip">${post.journalLogo ? `<img src="${escapeHtml(post.journalLogo)}" class="article-journal-logo" alt="logo">` : '<i class="fa-solid fa-newspaper"></i>'}<span>${escapeHtml(post.journalName)}</span></div>`
         : '';
     const publishedAt = formatArticleDateTime(post);
 
@@ -5050,16 +5161,16 @@ function buildArticleCardMarkup(post) {
             <div class="article-separator"></div>
             ${renderArticleBodyMarkup(post)}
             ${mentionedCities.length ? `<div class="article-linked-modules"><div class="article-linked-title">Cités citées</div><div class="article-linked-list">${mentionedCities.map(city => `<button class="article-linked-chip module-cites" onclick="event.stopPropagation(); openCityDetailById('${city._id}')">${escapeHtml(city.name)}</button>`).join('')}</div></div>` : ''}
-            <div class="article-footer-signature" onclick="event.stopPropagation(); openProfile('${post.authorName.replace(/'/g, "\\'")}')">
-                <img src="${post.authorAvatar}" class="article-sig-avatar">
+            <div class="article-footer-signature" onclick="event.stopPropagation(); openProfile('${escJsArg(post.authorName || '')}')">
+                <img src="${escapeHtml(post.authorAvatar)}" class="article-sig-avatar">
                 <div>
-                    <div class="article-sig-name">${post.authorName}</div>
-                    <div class="article-sig-role">${post.authorRole}${partyHTML}</div>
+                    <div class="article-sig-name">${escapeHtml(post.authorName)}</div>
+                    <div class="article-sig-role">${escapeHtml(post.authorRole)}${partyHTML}</div>
                 </div>
             </div>
             <div class="article-actions">
-                <button class="action-item ${post.likes.includes(currentFeedCharId)?'liked':''}" onclick="event.stopPropagation(); toggleLike('${post._id}')"><i class="fa-solid fa-heart"></i> ${getPostLikeCountLabel(post)}</button>
-                ${IS_ADMIN ? `<button class="action-item" onclick="event.stopPropagation(); openAdminStatsModal('${post._id}', '${getPostLikeCountLabel(post).replace(/'/g, "\\'")}')" title="Admin: modifier likes" style="color:var(--warning);"><i class="fa-solid fa-pen"></i></button>` : ''}
+                <button class="action-item ${(post.likes || []).includes(currentFeedCharId)?'liked':''}" onclick="event.stopPropagation(); toggleLike('${post._id}')"><i class="fa-solid fa-heart"></i> ${getPostLikeCountLabel(post)}</button>
+                ${IS_ADMIN ? `<button class="action-item" onclick="event.stopPropagation(); openAdminStatsModal('${escJsArg(post._id)}', '${escJsArg(getPostLikeCountLabel(post))}')" title="Admin: modifier likes" style="color:var(--warning);"><i class="fa-solid fa-pen"></i></button>` : ''}
             </div>
         </div>`;
 }
@@ -5282,6 +5393,7 @@ socket.on('events_data', (events) => {
 
     const c = document.getElementById('events-list'); if(!c) return;
     c.innerHTML = '';
+    if(!Array.isArray(events)) events = [];
     if(events.length === 0) {
         c.innerHTML = '<div class="actu-empty"><i class="fa-solid fa-calendar-xmark"></i><p>Aucun événement planifié.</p></div>';
         return;
@@ -5289,7 +5401,7 @@ socket.on('events_data', (events) => {
     // Sort: futurs/aujourd'hui en premier (asc = le plus proche d'abord), puis passé (desc = le plus récent d'abord)
     const parseEventDate = (d) => {
         if(!d) return 0;
-        const p = d.split('/');
+        const p = String(d).split('/');
         if(p.length === 3) return new Date(p[2]+'-'+p[1]+'-'+p[0]).getTime();
         return new Date(d).getTime() || 0;
     };
@@ -5303,15 +5415,16 @@ socket.on('events_data', (events) => {
     if(currentView === 'accueil') renderAccueil();
     buildAdminConsoleOverview();
     let lastDate = null;
+    let eventsHtml = '';
     sortedEvents.forEach(ev => {
         if(ev.date !== lastDate) {
             lastDate = ev.date;
-            c.innerHTML += `<div class="actu-date-header"><span>${ev.jour ? ev.jour + ' · ' : ''}${ev.date}</span></div>`;
+            eventsHtml += `<div class="actu-date-header"><span>${ev.jour ? escapeHtml(ev.jour) + ' · ' : ''}${escapeHtml(ev.date)}</span></div>`;
         }
-        const delBtn = IS_ADMIN ? `<button class="actu-del-btn" onclick="deleteEvent('${ev._id}')"><i class="fa-solid fa-trash"></i></button>` : '';
-        c.innerHTML += `
+        const delBtn = IS_ADMIN ? `<button class="actu-del-btn" onclick="deleteEvent('${escJsArg(ev._id)}')"><i class="fa-solid fa-trash"></i></button>` : '';
+        eventsHtml += `
             <div class="actu-event-item">
-                <div class="actu-time">${ev.heure || '—'}</div>
+                <div class="actu-time">${escapeHtml(ev.heure || '—')}</div>
                 <div class="actu-dot-line"><div class="actu-dot"></div><div class="actu-line"></div></div>
                 <div class="actu-event-body">
                     <span class="actu-event-text">${escapeHtml(ev.evenement)}</span>
@@ -5319,12 +5432,13 @@ socket.on('events_data', (events) => {
                 </div>
             </div>`;
     });
+    c.innerHTML = eventsHtml;
 });
 
 // ==================== BANDEAU D'ALERTE GLOBAL [NOUVEAU] ====================
 socket.on('alert_data', (alert) => {
     const banner = document.getElementById('global-alert-banner');
-    if(!banner) return;
+    if(!banner || !alert) return;
     document.getElementById('global-alert-text').textContent = alert.message;
     banner.className = `global-alert-banner alert-${alert.color}`;
     banner.classList.remove('hidden');
@@ -5453,9 +5567,9 @@ function renderNewCharCompanies() {
     if(!list) return;
     list.innerHTML = newCharCompanies.map((co, i) => `
         <div style="display:flex;align-items:center;gap:8px;padding:6px 8px;background:var(--bg-tertiary);border-radius:var(--radius-sm);margin-bottom:5px;border:1px solid var(--border);">
-            ${co.logo ? `<img src="${co.logo}" style="width:22px;height:22px;border-radius:4px;object-fit:cover;">` : '<i class="fa-solid fa-building" style="color:var(--text-muted);"></i>'}
-            <span style="flex:1;font-size:0.82rem;font-weight:600;">${co.name}</span>
-            <span style="font-size:0.72rem;color:var(--text-muted);">${co.role}</span>
+            ${co.logo ? `<img src="${escapeHtml(co.logo)}" style="width:22px;height:22px;border-radius:4px;object-fit:cover;">` : '<i class="fa-solid fa-building" style="color:var(--text-muted);"></i>'}
+            <span style="flex:1;font-size:0.82rem;font-weight:600;">${escapeHtml(co.name)}</span>
+            <span style="font-size:0.72rem;color:var(--text-muted);">${escapeHtml(co.role)}</span>
             <button onclick="removeNewCharCompany(${i})" style="background:none;border:none;color:var(--danger);cursor:pointer;font-size:0.8rem;"><i class="fa-solid fa-xmark"></i></button>
         </div>`).join('');
 }
@@ -5481,9 +5595,9 @@ function renderEditCharCompanies() {
     if(!list) return;
     list.innerHTML = editCharCompanies.map((co, i) => `
         <div style="display:flex;align-items:center;gap:8px;padding:6px 8px;background:var(--bg-tertiary);border-radius:var(--radius-sm);margin-bottom:5px;border:1px solid var(--border);">
-            ${co.logo ? `<img src="${co.logo}" style="width:22px;height:22px;border-radius:4px;object-fit:cover;">` : '<i class="fa-solid fa-building" style="color:var(--text-muted);"></i>'}
-            <span style="flex:1;font-size:0.82rem;font-weight:600;">${co.name}</span>
-            <span style="font-size:0.72rem;color:var(--text-muted);">${co.role}</span>
+            ${co.logo ? `<img src="${escapeHtml(co.logo)}" style="width:22px;height:22px;border-radius:4px;object-fit:cover;">` : '<i class="fa-solid fa-building" style="color:var(--text-muted);"></i>'}
+            <span style="flex:1;font-size:0.82rem;font-weight:600;">${escapeHtml(co.name)}</span>
+            <span style="font-size:0.72rem;color:var(--text-muted);">${escapeHtml(co.role)}</span>
             <button onclick="removeEditCharCompany(${i})" style="background:none;border:none;color:var(--danger);cursor:pointer;font-size:0.8rem;"><i class="fa-solid fa-xmark"></i></button>
         </div>`).join('');
 }
@@ -5541,7 +5655,7 @@ function renderMesPersos() {
         if (companies.length > 0) {
             const first = companies[0];
             compHTML = `<div class="mp-company-item">
-                <div class="mp-company-logo-wrap">${first.logo ? `<img src="${first.logo}" class="mp-company-logo">` : '<i class="fa-solid fa-building"></i>'}</div>
+                <div class="mp-company-logo-wrap">${first.logo ? `<img src="${escapeHtml(first.logo)}" class="mp-company-logo">` : '<i class="fa-solid fa-building"></i>'}</div>
                 <div>
                     <div class="mp-company-name">${escapeHtml(first.name)}</div>
                     <div class="mp-company-role">${escapeHtml(first.role || '')}</div>
@@ -5551,20 +5665,20 @@ function renderMesPersos() {
             </div>`;
             if (companies.length > 1) compHTML += `<div class="mp-companies-more">et ${companies.length - 1} autre${companies.length - 1 > 1 ? 's' : ''}</div>`;
         }
-        const partyHTML = char.partyName ? `<div class="mp-char-party">${char.partyLogo ? `<img src="${char.partyLogo}" class="party-logo" style="width:14px;height:14px;">` : ''} ${escapeHtml(char.partyName)}</div>` : '';
+        const partyHTML = char.partyName ? `<div class="mp-char-party">${char.partyLogo ? `<img src="${escapeHtml(char.partyLogo)}" class="party-logo" style="width:14px;height:14px;">` : ''} ${escapeHtml(char.partyName)}</div>` : '';
         card.innerHTML = `
             <div class="mp-char-header">
-                <img src="${char.avatar}" class="mp-char-avatar" onclick="openProfile('${char.name.replace(/'/g, "\\'")}')">
+                <img src="${escapeHtml(char.avatar)}" class="mp-char-avatar" onclick="openProfile('${escJsArg(char.name || '')}')">
                 <div class="mp-char-info">
-                    <div class="mp-char-name" style="color:${char.color || 'white'}">${escapeHtml(char.name)}</div>
+                    <div class="mp-char-name" style="color:${escapeHtml(safeCss(char.color, 'white'))}">${escapeHtml(char.name)}</div>
                     <div class="mp-char-role">${escapeHtml(char.role)}</div>
                     ${partyHTML}
                     ${char.description ? `<div class="mp-char-desc">${escapeHtml(char.description)}</div>` : ''}
                 </div>
                 <div class="mp-char-actions">
-                    <button onclick="openProfile('${char.name.replace(/'/g, "\\'")}');" class="btn-mini-action" title="Profil"><i class="fa-solid fa-user"></i></button>
-                    <button onclick="prepareEditCharacter('${char._id}')" class="btn-mini-action" title="Modifier"><i class="fa-solid fa-pen"></i></button>
-                    <button onclick="deleteCharacter('${char._id}')" class="btn-mini-action" title="Supprimer" style="color:#da373c;"><i class="fa-solid fa-trash"></i></button>
+                    <button onclick="openProfile('${escJsArg(char.name || '')}');" class="btn-mini-action" title="Profil"><i class="fa-solid fa-user"></i></button>
+                    <button onclick="prepareEditCharacter('${escJsArg(char._id)}')" class="btn-mini-action" title="Modifier"><i class="fa-solid fa-pen"></i></button>
+                    <button onclick="deleteCharacter('${escJsArg(char._id)}')" class="btn-mini-action" title="Supprimer" style="color:#da373c;"><i class="fa-solid fa-trash"></i></button>
                 </div>
             </div>
             <div class="mp-char-stats">
@@ -5633,7 +5747,7 @@ function renderAccueil() {
             const { titleText } = parseArticleContent(headline.content || '');
             const excerpt = getArticleExcerpt(headline.content || '', 180);
             headlinePrev.innerHTML = `
-                <div onclick="openArticleFullscreen('${headline._id}')">
+                <div onclick="openArticleFullscreen('${escJsArg(headline._id)}')">
                     <span class="accueil-headline-tag"><i class="fa-solid fa-star"></i> La Une</span>
                     <h3 class="accueil-headline-item-title">${escapeHtml(titleText)}</h3>
                     <p class="accueil-headline-item-excerpt">${escapeHtml(excerpt)}</p>
@@ -5658,13 +5772,13 @@ function renderAccueil() {
                 const rawText = (p.content||'').replace(/\[TITRE\](.*?)\[\/TITRE\]\n?/, '$1 — ');
                 const text = rawText.slice(0, 90);
                 const avatarSrc = p.isAnonymous ? '' : p.authorAvatar;
-                return `<div class="accueil-post-item" onclick="openTimelineTarget('feed', { postId: '${p._id}' })">
-                    ${avatarSrc ? `<img src="${avatarSrc}" class="accueil-post-avatar" onerror="this.style.opacity=0">` : `<span class="accueil-post-avatar" style="background:var(--bg-tertiary);display:inline-flex;align-items:center;justify-content:center;font-size:0.8rem;color:var(--text-dim);flex-shrink:0;border-radius:50%;">?</span>`}
+                return `<div class="accueil-post-item" onclick="openTimelineTarget('feed', { postId: '${escJsArg(p._id)}' })">
+                    ${avatarSrc ? `<img src="${escapeHtml(avatarSrc)}" class="accueil-post-avatar" onerror="this.style.opacity=0">` : `<span class="accueil-post-avatar" style="background:var(--bg-tertiary);display:inline-flex;align-items:center;justify-content:center;font-size:0.8rem;color:var(--text-dim);flex-shrink:0;border-radius:50%;">?</span>`}
                     <div class="accueil-post-meta">
-                        <span class="accueil-post-author" style="color:${p.isAnonymous?'#888':p.authorColor||'white'}">${name}</span>
+                        <span class="accueil-post-author" style="color:${p.isAnonymous?'#888':escapeHtml(safeCss(p.authorColor, 'white'))}">${name}</span>
                         <span class="accueil-post-content">${escapeHtml(text)}${rawText.length > 90 ? '…' : ''}</span>
                     </div>
-                    <span class="accueil-post-date">${p.date}</span>
+                    <span class="accueil-post-date">${escapeHtml(p.date)}</span>
                 </div>`;
             }).join('');
         } else {
@@ -5677,9 +5791,9 @@ function renderAccueil() {
         if(eventsCache.length) {
             eventsPrev.innerHTML = eventsCache.slice(0, 5).map(ev => `
                 <div class="accueil-event-item" onclick="switchView('actualites')">
-                    ${ev.date ? `<div class="accueil-event-date">${ev.jour ? ev.jour+' · ' : ''}${ev.date}</div>` : ''}
+                    ${ev.date ? `<div class="accueil-event-date">${ev.jour ? escapeHtml(ev.jour)+' · ' : ''}${escapeHtml(ev.date)}</div>` : ''}
                     <div class="accueil-event-main">
-                        <span class="accueil-event-time">${ev.heure || ''}</span>
+                        <span class="accueil-event-time">${escapeHtml(ev.heure || '')}</span>
                         <span class="accueil-event-text">${escapeHtml(ev.evenement)}</span>
                     </div>
                 </div>`).join('');
@@ -5697,8 +5811,8 @@ function renderAccueil() {
                 const prev = hist.length >= 2 ? hist[hist.length-2].value : s.currentValue;
                 const pct = prev ? ((s.currentValue - prev)/prev*100) : 0;
                 const col = pct > 0 ? '#23a559' : pct < 0 ? '#da373c' : '#888';
-                return `<div class="accueil-stock-item" onclick="switchView('bourse'); setTimeout(() => openStockDetail('${s._id}'), 90);">
-                    ${s.companyLogo ? `<img src="${s.companyLogo}" class="accueil-stock-logo">` : `<span class="accueil-stock-icon"><i class="fa-solid fa-building"></i></span>`}
+                return `<div class="accueil-stock-item" onclick="switchView('bourse'); setTimeout(() => openStockDetail('${escJsArg(s._id)}'), 90);">
+                    ${s.companyLogo ? `<img src="${escapeHtml(s.companyLogo)}" class="accueil-stock-logo">` : `<span class="accueil-stock-icon"><i class="fa-solid fa-building"></i></span>`}
                     <div class="accueil-stock-info">
                         <span class="accueil-stock-name">${escapeHtml(s.companyName)}</span>
                         <span class="accueil-stock-char">${escapeHtml(s.charName||'')}</span>
@@ -5718,10 +5832,10 @@ function renderAccueil() {
     if(charsPrev) {
         if(myCharacters.length) {
             charsPrev.innerHTML = myCharacters.map(c =>
-                `<div class="accueil-char-item" onclick="openProfile('${c.name.replace(/'/g,"\\'")}')">
-                    <img src="${c.avatar}" class="accueil-char-avatar" style="border-color:${c.color||'var(--accent)'}">
+                `<div class="accueil-char-item" onclick="openProfile('${escJsArg(c.name || '')}')">
+                    <img src="${escapeHtml(c.avatar)}" class="accueil-char-avatar" style="border-color:${escapeHtml(safeCss(c.color, 'var(--accent)'))}">
                     <div class="accueil-char-info">
-                        <span class="accueil-char-name" style="color:${c.color||'white'}">${escapeHtml(c.name)}</span>
+                        <span class="accueil-char-name" style="color:${escapeHtml(safeCss(c.color, 'white'))}">${escapeHtml(c.name)}</span>
                         <span class="accueil-char-role">${escapeHtml(c.role||'')}</span>
                     </div>
                     ${c.capital > 0 ? `<span class="accueil-char-capital">${formatStockValue(c.capital)}</span>` : ''}
@@ -5833,6 +5947,7 @@ function trendClass(trend) {
 function loadCities() { socket.emit('request_cities'); }
 
 socket.on('cities_data', (cities) => {
+    if(!Array.isArray(cities)) cities = [];
     citiesData = cities;
     renderCitiesGrid(cities);
     renderCitiesRankings(cities);
@@ -5856,7 +5971,7 @@ function renderCitiesGrid(cities) {
         const group = groups[archip]; if(!group || !group.length) return;
         const section = document.createElement('div');
         section.className = 'cites-section';
-        section.innerHTML = `<div class="cites-section-title">${archip}</div>`;
+        section.innerHTML = `<div class="cites-section-title">${escapeHtml(archip)}</div>`;
         const grid = document.createElement('div');
         grid.className = 'cites-grid';
 
@@ -5865,13 +5980,13 @@ function renderCitiesGrid(cities) {
             const evolHTML = evol !== null
                 ? `<span class="city-card-evol ${evol >= 0 ? 'evol-pos' : 'evol-neg'}">${evol >= 0 ? '▲ +' : '▼ '}${evol.toFixed(1)}%</span>`
                 : '';
-            const flagHTML = city.flag ? `<img src="${city.flag}" class="city-card-flag" alt="drapeau">` : '';
+            const flagHTML = city.flag ? `<img src="${escapeHtml(city.flag)}" class="city-card-flag" alt="drapeau">` : '';
             const card = document.createElement('div');
             card.className = `city-card ${trendClass(city.trend)}`;
             card.onclick = () => openCityDetail(city);
             card.innerHTML = `
                 ${flagHTML}
-                <div class="city-card-name">${city.name}</div>
+                <div class="city-card-name">${escapeHtml(city.name)}</div>
                 <div class="city-card-edc-row">
                     <span class="city-card-edc-label">EDC</span>
                     <span class="city-card-edc-value">${formatEDC(city.baseEDC)}</span>
@@ -5959,7 +6074,7 @@ function renderCityConnections(city) {
         </div>
         <div class="city-related-card">
             <div class="city-related-card-head module-map"><span>Monde</span><strong>${relatedTimeline.length}</strong></div>
-            ${relatedTimeline.length ? relatedTimeline.map(item => `<button class="city-related-item" onclick="openTimelineTarget('${item.relatedView || 'cites'}', ${JSON.stringify(item.relatedData || { cityId: city._id }).replace(/"/g, '&quot;')})"><span>${escapeHtml(item.title || 'Signal')}</span><strong>${escapeHtml(item.summary || '')}</strong></button>`).join('') : '<div class="city-related-empty">Aucun signal monde.</div>'}
+            ${relatedTimeline.length ? relatedTimeline.map(item => `<button class="city-related-item" onclick="openTimelineTarget('${escJsArg(item.relatedView || 'cites')}', ${escapeHtml(JSON.stringify(item.relatedData || { cityId: city._id }))})"><span>${escapeHtml(item.title || 'Signal')}</span><strong>${escapeHtml(item.summary || '')}</strong></button>`).join('') : '<div class="city-related-empty">Aucun signal monde.</div>'}
         </div>`;
 }
 
@@ -6092,12 +6207,12 @@ function renderCitiesRankings(cities) {
     }
 
     function buildRow(city, rank, prevRanks, valueHTML) {
-        const flagHTML = city.flag ? `<img src="${city.flag}" class="rank-flag" alt="">` : '<span class="rank-flag-ph"></span>';
+        const flagHTML = city.flag ? `<img src="${escapeHtml(city.flag)}" class="rank-flag" alt="">` : '<span class="rank-flag-ph"></span>';
         const arrow = rankArrow(prevRanks, city._id, rank);
         return `<div class="rank-row" style="animation-delay:${rank * 0.04}s">
             <span class="rank-num ${rankNumClass(rank)}">${rank}</span>
             ${flagHTML}
-            <span class="rank-name">${city.name}</span>
+            <span class="rank-name">${escapeHtml(city.name)}</span>
             ${arrow}
             <span class="rank-value">${valueHTML}</span>
         </div>`;
@@ -7129,13 +7244,13 @@ function renderStockCard(stock, index) {
     card.addEventListener('click', () => openStockDetail(String(stock._id)));
     card.innerHTML = `
         <div class="stock-header">
-            <div class="stock-logo-wrap" style="border-color:${stock.stockColor || 'var(--accent)'}">
-                ${stock.companyLogo ? `<img src="${stock.companyLogo}" class="stock-logo" alt="">` : `<i class="fa-solid fa-building"></i>`}
-                ${stock.companyLogo ? `<div class="stock-logo-popup"><img src="${stock.companyLogo}" alt="${escapeHtml(stock.companyName)}"></div>` : ''}
+            <div class="stock-logo-wrap" style="border-color:${escapeHtml(safeCss(stock.stockColor, 'var(--accent)'))}">
+                ${stock.companyLogo ? `<img src="${escapeHtml(stock.companyLogo)}" class="stock-logo" alt="">` : `<i class="fa-solid fa-building"></i>`}
+                ${stock.companyLogo ? `<div class="stock-logo-popup"><img src="${escapeHtml(stock.companyLogo)}" alt="${escapeHtml(stock.companyName)}"></div>` : ''}
             </div>
             <div class="stock-info">
                 <div class="stock-name">${escapeHtml(stock.companyName)}</div>
-                <div class="stock-char" style="color:${stock.charColor || 'var(--text-muted)'}"><i class="fa-solid fa-user"></i> ${escapeHtml(stock.charName || '')}${stock.headquarters ? ` <span class="stock-hq"><i class="fa-solid fa-location-dot"></i> ${escapeHtml(stock.headquarters)}</span>` : ''}</div>
+                <div class="stock-char" style="color:${escapeHtml(safeCss(stock.charColor, 'var(--text-muted)'))}"><i class="fa-solid fa-user"></i> ${escapeHtml(stock.charName || '')}${stock.headquarters ? ` <span class="stock-hq"><i class="fa-solid fa-location-dot"></i> ${escapeHtml(stock.headquarters)}</span>` : ''}</div>
             </div>
             <div class="stock-badge ${isUp ? 'badge-up' : isDown ? 'badge-down' : 'badge-neutral'}">
                 ${isUp ? '▲' : isDown ? '▼' : '—'} ${Math.abs(pct).toFixed(2)}%
@@ -7168,12 +7283,12 @@ function renderCompactStockRow(stock, index) {
     row.addEventListener('click', () => openStockDetail(String(stock._id)));
     row.innerHTML = `
         <span class="stock-row-main">
-            <span class="stock-row-logo" style="border-color:${stock.stockColor || 'var(--accent)'}">
-                ${stock.companyLogo ? `<img src="${stock.companyLogo}" class="stock-row-logo-img" alt="">` : `<i class="fa-solid fa-building"></i>`}
+            <span class="stock-row-logo" style="border-color:${escapeHtml(safeCss(stock.stockColor, 'var(--accent)'))}">
+                ${stock.companyLogo ? `<img src="${escapeHtml(stock.companyLogo)}" class="stock-row-logo-img" alt="">` : `<i class="fa-solid fa-building"></i>`}
             </span>
             <span class="stock-row-ident">
                 <span class="stock-row-name">${escapeHtml(stock.companyName)}</span>
-                <span class="stock-row-meta" style="color:${stock.charColor || 'var(--text-muted)'}">${escapeHtml(stock.charName || 'Sans dirigeant')}${stock.headquarters ? ` · ${escapeHtml(stock.headquarters)}` : ''}</span>
+                <span class="stock-row-meta" style="color:${escapeHtml(safeCss(stock.charColor, 'var(--text-muted)'))}">${escapeHtml(stock.charName || 'Sans dirigeant')}${stock.headquarters ? ` · ${escapeHtml(stock.headquarters)}` : ''}</span>
             </span>
         </span>
         <span class="stock-row-trend ${isUp ? 'is-up' : isDown ? 'is-down' : 'is-flat'}">${isUp ? '▲' : isDown ? '▼' : '—'} ${Math.abs(pct).toFixed(2)}%</span>
@@ -7214,6 +7329,7 @@ function formatStockValue(v) {
 }
 
 socket.on('stocks_data', (stocks) => {
+    if(!Array.isArray(stocks)) stocks = [];
     stocksData = stocks;
     renderStockTicker(stocks);
     renderStockGrid(stocks);
@@ -7226,6 +7342,7 @@ socket.on('stocks_data', (stocks) => {
     buildAdminConsoleOverview();
 });
 socket.on('stocks_updated', (stocks) => {
+    if(!Array.isArray(stocks)) stocks = [];
     stocksData = stocks;
     renderStockTicker(stocks);
     renderStockGrid(stocks);
@@ -7257,7 +7374,7 @@ function renderStockTicker(stocks) {
         const color = pct > 0 ? '#23a559' : pct < 0 ? '#da373c' : '#888';
         const arrow = pct > 0 ? '▲' : pct < 0 ? '▼' : '—';
         const logoHTML = s.companyLogo
-            ? `<span class="ticker-logo-wrap"><img src="${s.companyLogo}" class="ticker-logo" alt=""><div class="ticker-logo-popup"><img src="${s.companyLogo}" alt="${escapeHtml(s.companyName)}"></div></span>`
+            ? `<span class="ticker-logo-wrap"><img src="${escapeHtml(s.companyLogo)}" class="ticker-logo" alt=""><div class="ticker-logo-popup"><img src="${escapeHtml(s.companyLogo)}" alt="${escapeHtml(s.companyName)}"></div></span>`
             : '';
         return `<span class="ticker-item">
             ${logoHTML}
@@ -7529,10 +7646,10 @@ socket.on('all_chars_companies', (data) => {
     if(!select) return;
     const prevVal = select.value;
     select.innerHTML = '<option value="">— Choisir une entreprise —</option>';
-    data.forEach(c => {
+    (Array.isArray(data) ? data : []).forEach(c => {
         if(c.companies && c.companies.length > 0) {
             const og = document.createElement('optgroup');
-            og.label = `${c.charName}`;
+            og.label = `${c.charName || ''}`;
             c.companies.forEach(co => {
                 const opt = document.createElement('option');
                 opt.value = JSON.stringify({ charId: c.charId, charName: c.charName, charColor: c.charColor, companyName: co.name, companyLogo: co.logo || '' });
@@ -7689,9 +7806,9 @@ function openStockDetail(stockId) {
             ${stock.companyLogo ? `<img src="${escapeHtml(stock.companyLogo)}" class="stock-detail-logo" alt="">` : `<div class="stock-detail-logo-placeholder"><i class="fa-solid fa-building"></i></div>`}
             <div class="stock-detail-info">
                 <div class="stock-detail-name">${escapeHtml(stock.companyName)}</div>
-                <div class="stock-detail-char" style="color:${stock.charColor||'var(--text-muted)'}"><i class="fa-solid fa-user"></i> ${escapeHtml(stock.charName||'')}</div>
+                <div class="stock-detail-char" style="color:${escapeHtml(safeCss(stock.charColor, 'var(--text-muted)'))}"><i class="fa-solid fa-user"></i> ${escapeHtml(stock.charName||'')}</div>
                 ${stock.headquarters ? `<div class="stock-detail-meta"><i class="fa-solid fa-location-dot"></i> ${escapeHtml(stock.headquarters)}</div>` : ''}
-                ${stock.charId ? `<div class="stock-detail-links"><button class="btn-secondary" onclick="openProfile('${String(stock.charName || '').replace(/'/g, "\\'")}')"><i class="fa-solid fa-user"></i> Ouvrir le profil</button></div>` : ''}
+                ${stock.charId ? `<div class="stock-detail-links"><button class="btn-secondary" onclick="openProfile('${escJsArg(stock.charName || '')}')"><i class="fa-solid fa-user"></i> Ouvrir le profil</button></div>` : ''}
             </div>
         </div>
         <div class="stock-detail-value-row">
@@ -7717,7 +7834,7 @@ function openStockDetail(stockId) {
             </div>
             <div class="stock-detail-section">
                 <div class="stock-detail-section-title"><i class="fa-solid fa-wave-square"></i> Impact monde</div>
-                ${relatedTimeline.length ? relatedTimeline.map(item => `<button class="stock-detail-related-item" onclick="openTimelineTarget('${item.relatedView || 'bourse'}', ${JSON.stringify(item.relatedData || { stockId }).replace(/"/g, '&quot;')})"><span>${escapeHtml(item.title || 'Signal')}</span><strong>${escapeHtml(item.summary || '')}</strong></button>`).join('') : '<div class="stock-detail-empty">Aucun signal récent lié à cette entreprise.</div>'}
+                ${relatedTimeline.length ? relatedTimeline.map(item => `<button class="stock-detail-related-item" onclick="openTimelineTarget('${escJsArg(item.relatedView || 'bourse')}', ${escapeHtml(JSON.stringify(item.relatedData || { stockId }))})"><span>${escapeHtml(item.title || 'Signal')}</span><strong>${escapeHtml(item.summary || '')}</strong></button>`).join('') : '<div class="stock-detail-empty">Aucun signal récent lié à cette entreprise.</div>'}
             </div>
         </div>
     `;
@@ -7777,6 +7894,7 @@ function loadWiki() {
 }
 
 socket.on('wiki_pages_data', (pages) => {
+    if(!Array.isArray(pages)) pages = [];
     wikiCache = pages;
     renderWikiList(pages);
     updateWikiAdminUI();
@@ -7792,7 +7910,7 @@ function renderWikiList(pages) {
     if(!container) return;
 
     // On ne réaffiche la liste que si on est sur la vue liste
-    if(!document.getElementById('wiki-list-view').classList.contains('hidden')) {
+    if(!document.getElementById('wiki-list-view')?.classList.contains('hidden')) {
         const categories = { histoire: [], personnages: [], lore: [] };
         pages.forEach(p => {
             const cat = p.category || 'histoire';
@@ -7804,10 +7922,10 @@ function renderWikiList(pages) {
         for(const [cat, items] of Object.entries(categories)) {
             if(!items.length) continue;
             html += `<div class="wiki-category-section">
-                <div class="wiki-category-title">${LABELS[cat] || cat}</div>
+                <div class="wiki-category-title">${LABELS[cat] || escapeHtml(cat)}</div>
                 <div class="wiki-cards-grid">
                     ${items.map(p => `
-                        <div class="wiki-card" onclick="openWikiPage('${p._id}')">
+                        <div class="wiki-card" onclick="openWikiPage('${escJsArg(p._id)}')">
                             ${p.coverImage ? `<img src="${escapeHtml(p.coverImage)}" class="wiki-card-cover" alt="">` : `<div class="wiki-card-cover wiki-card-cover-placeholder"><i class="fa-solid fa-book-open"></i></div>`}
                             <div class="wiki-card-body">
                                 <div class="wiki-card-title">${escapeHtml(p.title)}</div>
@@ -7849,7 +7967,7 @@ function openWikiPage(id) {
     content.innerHTML = `
         ${coverHTML}
         <div class="wiki-page-header">
-            <span class="wiki-page-cat">${LABELS[page.category] || page.category}</span>
+            <span class="wiki-page-cat">${LABELS[page.category] || escapeHtml(page.category)}</span>
             <h1 class="wiki-page-title">${escapeHtml(page.title)}</h1>
             <div class="wiki-page-meta">Par ${escapeHtml(page.authorName || 'Admin')} · Mis à jour le ${new Date(page.updatedAt).toLocaleDateString('fr-FR')}</div>
         </div>
@@ -7863,17 +7981,7 @@ function closeWikiPage() {
     document.getElementById('wiki-page-view').classList.add('hidden');
 }
 
-function renderWikiMarkdown(text) {
-    if(!text) return '';
-    return text
-        .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-        .replace(/^#{3} (.+)$/gm, '<h3>$1</h3>')
-        .replace(/^#{2} (.+)$/gm, '<h2>$1</h2>')
-        .replace(/^#{1} (.+)$/gm, '<h1>$1</h1>')
-        .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
-        .replace(/\*(.+?)\*/g, '<em>$1</em>')
-        .replace(/\n/g, '<br>');
-}
+// (Ancienne définition de renderWikiMarkdown supprimée : elle était silencieusement écrasée par celle plus bas.)
 
 // --- Admin Wiki ---
 function openWikiCreateModal() {
@@ -8034,7 +8142,7 @@ function renderWikiMarkdown(md) {
         .replace(/^## (.+)$/gm, '<h2>$1</h2>')
         .replace(/^# (.+)$/gm, '<h1>$1</h1>')
         .replace(/^---$/gm, '<hr>')
-        .replace(/^> (.+)$/gm, '<blockquote>$1</blockquote>')
+        .replace(/^&gt; (.+)$/gm, '<blockquote>$1</blockquote>') // '>' est déjà échappé en &gt; à ce stade
         .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
         .replace(/\*(.+?)\*/g, '<em>$1</em>')
         .replace(/\n/g, '<br>');
@@ -8155,7 +8263,7 @@ function populateAdminCompanyOwnerSelect(selectedCharId = '') {
     if(!select) return;
     const chars = getAdminCharactersCatalog();
     select.innerHTML = chars.length
-        ? chars.map(char => `<option value="${char._id}">${escapeHtml(char.name || 'Sans nom')} · ${escapeHtml(char.ownerUsername || 'n/a')}</option>`).join('')
+        ? chars.map(char => `<option value="${escapeHtml(char._id)}">${escapeHtml(char.name || 'Sans nom')} · ${escapeHtml(char.ownerUsername || 'n/a')}</option>`).join('')
         : '<option value="">Aucun personnage disponible</option>';
     if(selectedCharId) select.value = selectedCharId;
 }
@@ -8225,6 +8333,7 @@ socket.on('admin_stats_data', (data) => {
     buildAdminConsoleOverview();
 });
 socket.on('admin_users_data', (users) => {
+    if(!Array.isArray(users)) users = [];
     adminUsersCache = users;
     if(expandedAdminUserId && !users.some(u => u._id === expandedAdminUserId)) expandedAdminUserId = null;
     populateAdminCompanyOwnerSelect(document.getElementById('admin-company-char-id')?.value || '');
@@ -8236,11 +8345,13 @@ socket.on('admin_logs_data', (logs) => {
     buildAdminConsoleOverview();
 });
 socket.on('admin_companies_data', (companies) => {
+    if(!Array.isArray(companies)) companies = [];
     adminCompaniesCache = companies;
     populateAdminCompanyOwnerSelect(document.getElementById('admin-company-char-id')?.value || '');
     renderAdminCompanies(companies);
 });
 socket.on('admin_action_result', (data) => {
+    data = data || {};
     if(data.success || data.ok) {
         if(data.msg) alert(data.msg);
         loadAdminData();
@@ -8257,9 +8368,9 @@ function renderAdminUsers(users) {
         const adminBadge = u.isAdmin ? '<span class="admin-user-badge admin-badge-admin">admin</span>' : '<span class="admin-user-badge">user</span>';
         const chars = Array.isArray(u.characters) ? u.characters : [];
         const isExpanded = expandedAdminUserId === u._id;
-        const safeUsername = String(u.username || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+        const safeUsername = escJsArg(u.username || '');
         const charsHtml = chars.length
-            ? `<div class="admin-user-characters">${chars.map(char => `<span class="admin-char-chip"><img src="${char.avatar || ''}" class="admin-char-chip-avatar" alt=""><button class="admin-char-chip-main" onclick="openProfileById('${char._id}')"><span class="admin-char-chip-name" style="color:${char.color || 'white'}">${escapeHtml(char.name || '')}</span><span class="admin-char-chip-role">${escapeHtml(char.role || '')}</span></button><button class="admin-char-chip-action" onclick="event.stopPropagation(); openProfileById('${char._id}')" title="Profil"><i class="fa-solid fa-user"></i></button><button class="admin-char-chip-action" onclick="event.stopPropagation(); prepareEditAnyCharacter('${char._id}')" title="Modifier"><i class="fa-solid fa-pen"></i></button></span>`).join('')}</div>`
+            ? `<div class="admin-user-characters">${chars.map(char => `<span class="admin-char-chip"><img src="${escapeHtml(char.avatar || '')}" class="admin-char-chip-avatar" alt=""><button class="admin-char-chip-main" onclick="openProfileById('${escJsArg(char._id)}')"><span class="admin-char-chip-name" style="color:${escapeHtml(safeCss(char.color, 'white'))}">${escapeHtml(char.name || '')}</span><span class="admin-char-chip-role">${escapeHtml(char.role || '')}</span></button><button class="admin-char-chip-action" onclick="event.stopPropagation(); openProfileById('${char._id}')" title="Profil"><i class="fa-solid fa-user"></i></button><button class="admin-char-chip-action" onclick="event.stopPropagation(); prepareEditAnyCharacter('${char._id}')" title="Modifier"><i class="fa-solid fa-pen"></i></button></span>`).join('')}</div>`
             : '<div class="admin-user-nochars">Aucun personnage</div>';
         return `<div class="admin-user-row ${isExpanded ? 'is-open' : ''}">
             <div class="admin-user-summary ${isExpanded ? 'is-open' : ''}" role="button" tabindex="0" aria-expanded="${isExpanded ? 'true' : 'false'}" onclick="toggleAdminUserExpand('${u._id}')" onkeydown="if(event.key==='Enter' || event.key===' '){ event.preventDefault(); toggleAdminUserExpand('${u._id}'); }">
@@ -8309,7 +8420,8 @@ function renderAdminCompanies(companies) {
         const logo = company.logo
             ? `<img src="${escapeHtml(company.logo)}" class="admin-company-logo" alt="">`
             : '<div class="admin-company-logo admin-company-logo-fallback"><i class="fa-solid fa-building"></i></div>';
-        const safeName = String(company.name || '').replace(/'/g, '&#39;');
+        // '&#39;' était décodé en ' avant l'exécution du onclick -> chaîne JS cassée. On échappe pour JS puis HTML.
+        const safeName = escJsArg(company.name || '');
         return `<div class="admin-company-card">
             <div class="admin-company-head">
                 ${logo}
@@ -8328,7 +8440,7 @@ function renderAdminCompanies(companies) {
             <div class="admin-company-actions">
                 <button class="btn-secondary" onclick="editAdminCompany('${item.charId}', ${item.companyIndex})"><i class="fa-solid fa-pen"></i> Modifier</button>
                 <button class="btn-secondary" onclick="adminSetCompanyRevenue('${item.charId}', '${safeName}', ${Number(company.revenue || 0)})"><i class="fa-solid fa-sack-dollar"></i> CA</button>
-                ${item.stock ? `<button class="btn-secondary" onclick="openStockEditModal('${item.stock.stockId}')"><i class="fa-solid fa-chart-line"></i> Action</button>` : `<button class="btn-secondary" onclick="openStockAddModalForCompany('${item.charId}', '${String(item.charName || '').replace(/'/g, '&#39;')}', '${String(item.charColor || '').replace(/'/g, '&#39;')}', '${safeName}', '${String(company.logo || '').replace(/'/g, '&#39;')}')"><i class="fa-solid fa-plus"></i> Coter</button>`}
+                ${item.stock ? `<button class="btn-secondary" onclick="openStockEditModal('${item.stock.stockId}')"><i class="fa-solid fa-chart-line"></i> Action</button>` : `<button class="btn-secondary" onclick="openStockAddModalForCompany('${escJsArg(item.charId)}', '${escJsArg(item.charName || '')}', '${escJsArg(item.charColor || '')}', '${safeName}', '${escJsArg(company.logo || '')}')"><i class="fa-solid fa-plus"></i> Coter</button>`}
                 <button class="admin-danger-btn" onclick="adminRemoveCompany('${item.charId}', ${item.companyIndex})"><i class="fa-solid fa-trash"></i> Supprimer</button>
             </div>
         </div>`;
@@ -8444,7 +8556,9 @@ function preventNativeSpaReloads() {
     observer.observe(document.body, { childList: true, subtree: true });
 }
 
-window.addEventListener('DOMContentLoaded', () => {
+// app.js est injecté dynamiquement par ui.js : DOMContentLoaded est en général déjà passé,
+// le handler ne s'exécutait donc jamais. On exécute immédiatement si le DOM est prêt.
+function initAppDomReady() {
     preventNativeSpaReloads();
     const bourseInput = document.getElementById('bourse-search-input');
     if(bourseInput) bourseInput.value = localStorage.getItem('bourse_search') || '';
@@ -8462,7 +8576,9 @@ window.addEventListener('DOMContentLoaded', () => {
     bindPersistentScroll('notif-list', 'notif-list-scroll');
     bindPersistentScroll('view-bourse', 'bourse-scroll');
     syncBourseFilterUI();
-});
+}
+if(document.readyState === 'loading') window.addEventListener('DOMContentLoaded', initAppDomReady);
+else initAppDomReady();
 function adminSetAlertQuick(active) {
     const msg   = document.getElementById('adminAlertMsgQuick')?.value?.trim() || '';
     const color = document.getElementById('adminAlertColorQuick')?.value || 'orange';
