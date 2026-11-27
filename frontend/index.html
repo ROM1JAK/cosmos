@@ -4,8 +4,10 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
     <title>Convsmos</title>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Syne:wght@400;500;600;700;800&amp;family=DM+Sans:ital,wght@0,300;0,400;0,500;0,600;1,400&amp;family=Playfair+Display:ital,wght@0,400;0,700;0,900;1,400;1,700&amp;display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css" integrity="sha512-iecdLmaskl7CVkqkXNQ/ZH/XLlvWZOJyj7Yy7tcenmpD1ypASozpmT/E0iPtmFIB46ZmdtAc9eNBvH0H/ZpiBw==" crossorigin="anonymous" referrerpolicy="no-referrer">
     <link rel="stylesheet" href="assets/css/style.css">
     <link rel="icon" type="image/png" href="assets/img/icone.png">
 </head>
@@ -24,8 +26,8 @@
                 <i class="fa-solid fa-circle-user"></i>
                 <span id="nav-account-label">Connexion</span>
             </button>
-            <button class="nav-hamburger-btn" type="button" onclick="toggleTopNavMenu()" aria-expanded="false" aria-controls="top-nav-links" title="Afficher le menu">
-                <i class="fa-solid fa-bars"></i>
+            <button aria-label="Afficher le menu" class="nav-hamburger-btn" type="button" onclick="toggleTopNavMenu()" aria-expanded="false" aria-controls="top-nav-links" title="Afficher le menu">
+                <i aria-hidden="true" class="fa-solid fa-bars"></i>
             </button>
         </div>
         <div class="nav-links" id="top-nav-links">
@@ -49,8 +51,8 @@
                 <i class="fa-solid fa-magnifying-glass"></i>
                 <span class="nav-label"> Recherche</span>
             </button>
-            <button class="nav-btn" id="btn-notifs" onclick="openNotifications()" style="position:relative;">
-                <i class="fa-solid fa-bell"></i>
+            <button aria-label="Notifications" class="nav-btn" id="btn-notifs" onclick="openNotifications()" style="position:relative;">
+                <i aria-hidden="true" class="fa-solid fa-bell"></i>
                 <span id="notif-badge" class="hidden"></span>
             </button>
         </div>
@@ -89,7 +91,7 @@
             <button onclick="submitUsernameChange()" class="btn-primary full-width" style="margin-bottom:10px;">Changer Pseudo</button>
             <div class="password-wrapper" style="margin-bottom:10px;">
                 <input type="password" id="settingsCodeInput" class="modal-input" readonly>
-                <button onclick="toggleSecretVisibility()" class="btn-eye"><i class="fa-solid fa-eye"></i></button>
+                <button aria-label="Afficher ou masquer le code" onclick="toggleSecretVisibility()" class="btn-eye"><i aria-hidden="true" class="fa-solid fa-eye"></i></button>
             </div>
             <button onclick="toggleNotifications()" id="btn-notif-toggle" class="btn-secondary full-width">Notifs</button>
             <!-- [NOUVEAU] Bouton alerte admin (affiché seulement si admin) -->
@@ -152,13 +154,13 @@
 
     <!-- [NOUVEAU] Profil plein écran -->
     <div id="profile-slide-panel">
-        <button onclick="closeProfileModal()" class="btn-close-profile"><i class="fa-solid fa-xmark"></i></button>
+        <button aria-label="Fermer le profil" onclick="closeProfileModal()" class="btn-close-profile"><i aria-hidden="true" class="fa-solid fa-xmark"></i></button>
 
         <!-- En-tête héro -->
         <div class="profile-hero">
             <div class="profile-hero-bg" id="profileHeroBg"></div>
             <div class="profile-hero-content">
-                <img id="profileAvatar" src="" class="profile-avatar-large">
+                <img id="profileAvatar" src="" alt="Avatar du personnage" class="profile-avatar-large">
                 <div class="profile-hero-info">
                     <h2 id="profileName">Nom</h2>
                     <span id="profileRole" class="profile-role-tag">Rôle</span>
@@ -262,7 +264,7 @@
     <div id="char-dm-modal" class="modal-overlay hidden" onclick="closeCharDmModal()">
         <div class="modal-box" style="max-width:500px; padding:0; overflow:hidden; max-height:80vh; display:flex; flex-direction:column;" onclick="event.stopPropagation()">
             <div style="padding:14px 16px; border-bottom:1px solid var(--border); display:flex; align-items:center; gap:10px; background:var(--bg-secondary);">
-                <img id="charDmTargetAvatar" src="" style="width:32px;height:32px;border-radius:50%;object-fit:cover;">
+                <img id="charDmTargetAvatar" src="" alt="" style="width:32px;height:32px;border-radius:50%;object-fit:cover;">
                 <div>
                     <div id="charDmTargetName" style="font-weight:700; color:white; font-size:0.9rem;"></div>
                     <div style="font-size:0.7rem; color:var(--accent-soft);">Message entre personnages</div>
@@ -281,7 +283,7 @@
             <div id="char-dm-typing" class="char-mp-typing hidden" style="padding:0 16px 8px;"></div>
             <div style="padding:10px 12px; border-top:1px solid var(--border); display:flex; gap:8px;">
                 <input id="charDmInput" type="text" class="modal-input" placeholder="Message..." style="flex:1; margin:0;" onkeyup="if(event.key==='Enter') sendCharDm()">
-                <button class="btn-primary" onclick="sendCharDm()"><i class="fa-solid fa-paper-plane"></i></button>
+                <button aria-label="Envoyer le message" class="btn-primary" onclick="sendCharDm()"><i aria-hidden="true" class="fa-solid fa-paper-plane"></i></button>
             </div>
         </div>
     </div>
@@ -310,7 +312,7 @@
                     <i class="fa-solid fa-comment-dots" style="color:var(--accent);"></i>
                     <h3>Discussion</h3>
                 </div>
-                <button onclick="closePostDetail()" class="post-detail-close"><i class="fa-solid fa-xmark"></i></button>
+                <button aria-label="Fermer" onclick="closePostDetail()" class="post-detail-close"><i aria-hidden="true" class="fa-solid fa-xmark"></i></button>
             </div>
             <div class="post-detail-scroll">
                 <div id="post-detail-content"></div>
@@ -324,7 +326,7 @@
                 <div id="comment-staging" class="chat-staging hidden"></div>
                 <div class="comment-form">
                     <input type="text" id="post-detail-comment-input" class="comment-input-field" placeholder="Écrire un commentaire...">
-                    <button class="btn-icon" onclick="toggleRecording('comment')" title="Vocal"><i class="fa-solid fa-microphone"></i></button>
+                    <button aria-label="Vocal" class="btn-icon" onclick="toggleRecording('comment')" title="Vocal"><i aria-hidden="true" class="fa-solid fa-microphone"></i></button>
                     <label class="btn-icon" style="cursor:pointer;" title="Joindre"><i class="fa-solid fa-paperclip"></i><input type="file" id="comment-file-input" class="hidden" accept="image/*,video/*" onchange="stageCommentMedia(this)"></label>
                     <button id="btn-detail-comment" class="btn-primary" style="padding:8px 16px;">Envoyer</button>
                 </div>
@@ -341,7 +343,7 @@
         </div>
     </div>
 
-    <button id="menu-toggle-btn" onclick="toggleSidebar()"><i class="fa-solid fa-bars"></i></button>
+    <button aria-label="Ouvrir le menu latéral" id="menu-toggle-btn" onclick="toggleSidebar()"><i aria-hidden="true" class="fa-solid fa-bars"></i></button>
 
     <div id="main-view-wrapper">
 
@@ -412,8 +414,8 @@
                 <!-- ===== [RÉSEAU] : Chat | Flux Social | MP Perso ===== -->
         <div id="view-reseau" class="view-section hidden reseau-view reseau-rail-collapsed" style="flex-direction:column;">
 
-            <button class="reseau-rail-handle" id="reseau-rail-handle" onclick="toggleReseauRail(true)" type="button" aria-expanded="false" title="Afficher les onglets réseau">
-                <i class="fa-solid fa-chevron-right"></i>
+            <button aria-label="Afficher les onglets réseau" class="reseau-rail-handle" id="reseau-rail-handle" onclick="toggleReseauRail(true)" type="button" aria-expanded="false" title="Afficher les onglets réseau">
+                <i aria-hidden="true" class="fa-solid fa-chevron-right"></i>
             </button>
 
             <!-- Barre d'onglets réseau -->
@@ -459,8 +461,8 @@
                                     <div class="chat-header">
                                         <span class="header-hash">#</span><h3 id="currentRoomName">Salon Global</h3>
                                         <div id="dm-header-actions" class="hidden" style="margin-left:auto; display:flex; gap:10px;">
-                                            <button onclick="deleteCurrentDmHistory()" style="background:none; border:none; cursor:pointer; color:#da373c;"><i class="fa-solid fa-trash"></i></button>
-                                            <button onclick="closeCurrentDm()" style="background:none; border:none; cursor:pointer; color:#aaa;"><i class="fa-solid fa-xmark"></i></button>
+                                            <button aria-label="Supprimer l’historique de la conversation" onclick="deleteCurrentDmHistory()" style="background:none; border:none; cursor:pointer; color:#da373c;"><i aria-hidden="true" class="fa-solid fa-trash"></i></button>
+                                            <button aria-label="Fermer la conversation" onclick="closeCurrentDm()" style="background:none; border:none; cursor:pointer; color:#aaa;"><i aria-hidden="true" class="fa-solid fa-xmark"></i></button>
                                         </div>
                                     </div>
 
@@ -473,7 +475,7 @@
                     
                                     <div id="input-wrapper">
                                         <div id="char-selector-wrapper" class="hidden">
-                                            <div id="char-bar-actions"><button id="btn-toggle-chars" onclick="toggleCharBar()"><i id="toggle-icon" class="fa-solid fa-chevron-up"></i></button></div>
+                                            <div id="char-bar-actions"><button aria-label="Afficher ou masquer les personnages" id="btn-toggle-chars" onclick="toggleCharBar()"><i id="toggle-icon" class="fa-solid fa-chevron-up"></i></button></div>
                                             <div id="char-bar-horizontal" class="char-bar-content hidden-bar"></div>
                                         </div>
                                         <div id="context-bar" class="hidden">
@@ -484,12 +486,12 @@
                                         <div id="emoji-picker" class="hidden"></div>
 
                                         <div id="input-zone">
-                                            <button class="btn-icon" onclick="document.getElementById('chat-img-input').click()"><i class="fa-solid fa-circle-plus"></i></button>
+                                            <button aria-label="Joindre une image" class="btn-icon" onclick="document.getElementById('chat-img-input').click()"><i aria-hidden="true" class="fa-solid fa-circle-plus"></i></button>
                                             <input id="txtInput" type="text" autocomplete="off" placeholder="Envoyer un message...">
                                             <!-- [NOUVEAU] Message crypté -->
-                                            <button class="btn-icon" onclick="openCryptoModal()" title="Message crypté"><i class="fa-solid fa-lock"></i></button>
-                                            <button class="btn-icon" id="btn-emoji" onclick="toggleEmojiPicker()"><i class="fa-solid fa-face-smile"></i></button>
-                                            <button class="btn-icon" id="btn-record-chat" onclick="toggleRecording('chat')"><i class="fa-solid fa-microphone"></i></button>
+                                            <button aria-label="Message crypté" class="btn-icon" onclick="openCryptoModal()" title="Message crypté"><i aria-hidden="true" class="fa-solid fa-lock"></i></button>
+                                            <button aria-label="Emojis" class="btn-icon" id="btn-emoji" onclick="toggleEmojiPicker()"><i aria-hidden="true" class="fa-solid fa-face-smile"></i></button>
+                                            <button aria-label="Message vocal" class="btn-icon" id="btn-record-chat" onclick="toggleRecording('chat')"><i aria-hidden="true" class="fa-solid fa-microphone"></i></button>
                                         </div>
                                     </div>
                                 </div>
@@ -557,8 +559,8 @@
                                     <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:10px;">
                                         <div style="display:flex; gap:10px;">
                                              <label class="btn-icon" style="cursor:pointer;"><i class="fa-solid fa-image"></i><input type="file" id="postMediaFile" accept="image/*,video/*" class="hidden" onchange="previewPostFile()"></label>
-                                             <button class="btn-icon" id="btn-record-feed" onclick="toggleRecording('feed')"><i class="fa-solid fa-microphone"></i></button>
-                                             <button class="btn-icon" onclick="togglePollUI()"><i class="fa-solid fa-chart-column"></i></button>
+                                             <button aria-label="Message vocal" class="btn-icon" id="btn-record-feed" onclick="toggleRecording('feed')"><i aria-hidden="true" class="fa-solid fa-microphone"></i></button>
+                                             <button aria-label="Ajouter un sondage" class="btn-icon" onclick="togglePollUI()"><i aria-hidden="true" class="fa-solid fa-chart-column"></i></button>
                                              <span id="postFileStatus" style="font-size:0.8em; color:#aaa; display:none;"></span>
                                         </div>
                                         <div style="display:flex; gap:10px; align-items:center;">
@@ -632,7 +634,7 @@
                                         <!-- Header de la conv : mon perso → cible -->
                                         <div class="char-mp-convo-header">
                                             <div class="char-mp-header-mine">
-                                                <img id="mpMySenderAvatar" src="" class="char-mp-header-avatar char-mp-avatar-mine">
+                                                <img id="mpMySenderAvatar" src="" alt="" class="char-mp-header-avatar char-mp-avatar-mine">
                                                 <div class="char-mp-header-info">
                                                     <div id="mpMySenderName" class="char-mp-header-name"></div>
                                                     <div id="mpMySenderRole" class="char-mp-header-role"></div>
@@ -640,7 +642,7 @@
                                             </div>
                                             <div class="char-mp-header-arrow"><i class="fa-solid fa-right-left"></i></div>
                                             <div class="char-mp-header-theirs" onclick="openProfileFromMp()">
-                                                <img id="mpTargetAvatar" src="" class="char-mp-header-avatar char-mp-avatar-target">
+                                                <img id="mpTargetAvatar" src="" alt="" class="char-mp-header-avatar char-mp-avatar-target">
                                                 <div class="char-mp-header-info" style="text-align:right;">
                                                     <div id="mpTargetName" class="char-mp-header-name"></div>
                                                     <div id="mpTargetRole" class="char-mp-header-role"></div>
@@ -658,9 +660,9 @@
 
                                         <!-- Zone d'envoi -->
                                         <div class="char-mp-input-bar">
-                                            <img id="mpInputSenderAvatar" src="" class="char-mp-input-avatar">
+                                            <img id="mpInputSenderAvatar" src="" alt="" class="char-mp-input-avatar">
                                             <input id="charMpInput" type="text" class="char-input" placeholder="Écrire en tant que…" style="flex:1;" onkeyup="if(event.key==='Enter')sendCharMpMessage()">
-                                            <button class="btn-primary" onclick="sendCharMpMessage()"><i class="fa-solid fa-paper-plane"></i></button>
+                                            <button aria-label="Envoyer le message" class="btn-primary" onclick="sendCharMpMessage()"><i aria-hidden="true" class="fa-solid fa-paper-plane"></i></button>
                                         </div>
                                     </div>
 
@@ -909,7 +911,7 @@
 
         <div id="city-detail-overlay" class="modal-overlay hidden" onclick="closeCityDetail()"></div>
         <div id="city-detail-panel" class="city-detail-panel">
-            <button onclick="closeCityDetail()" class="btn-close-profile"><i class="fa-solid fa-xmark"></i></button>
+            <button aria-label="Fermer la fiche cité" onclick="closeCityDetail()" class="btn-close-profile"><i aria-hidden="true" class="fa-solid fa-xmark"></i></button>
 
             <div class="city-hero" id="cityDetailHero">
                 <img id="cityDetailFlag" src="" class="city-detail-flag" style="display:none;" alt="drapeau">
@@ -1287,7 +1289,7 @@
             <!-- Panneau détail action -->
             <div id="stock-detail-overlay" class="modal-overlay hidden" onclick="closeStockDetail()"></div>
             <div id="stock-detail-panel" class="city-detail-panel">
-                <button onclick="closeStockDetail()" class="btn-close-profile"><i class="fa-solid fa-xmark"></i></button>
+                <button aria-label="Fermer le détail de l’action" onclick="closeStockDetail()" class="btn-close-profile"><i aria-hidden="true" class="fa-solid fa-xmark"></i></button>
                 <div id="stock-detail-content"></div>
                 <div id="stock-detail-admin" class="hidden">
                     <div class="city-section-title" style="color:#f59e0b;margin-top:20px;"><i class="fa-solid fa-sliders"></i> Admin — Chiffre d'affaires</div>
@@ -1343,11 +1345,11 @@
                     </div>
                     <div class="bourse-toolbar-side">
                         <div class="bourse-layout-toggle" aria-label="Mode d'affichage de la bourse">
-                            <button class="bourse-layout-btn active" data-layout="cards" onclick="setBourseLayout('cards')" title="Vue cartes">
-                                <i class="fa-solid fa-grid-2"></i>
+                            <button aria-label="Vue cartes" class="bourse-layout-btn active" data-layout="cards" onclick="setBourseLayout('cards')" title="Vue cartes">
+                                <i aria-hidden="true" class="fa-solid fa-table-cells-large"></i>
                             </button>
-                            <button class="bourse-layout-btn" data-layout="compact" onclick="setBourseLayout('compact')" title="Vue compacte">
-                                <i class="fa-solid fa-table-list"></i>
+                            <button aria-label="Vue compacte" class="bourse-layout-btn" data-layout="compact" onclick="setBourseLayout('compact')" title="Vue compacte">
+                                <i aria-hidden="true" class="fa-solid fa-table-list"></i>
                             </button>
                         </div>
                         <label class="bourse-sort-wrap" for="bourse-sort-select">
@@ -1373,8 +1375,8 @@
                 <div id="bourse-ranking-section" class="bourse-ranking-section">
                     <div class="bourse-ranking-title">
                         <div class="bourse-ranking-title-main"><i class="fa-solid fa-trophy"></i> Classement Entreprises par CA</div>
-                        <button id="bourse-ranking-toggle" class="bourse-ranking-toggle" onclick="toggleBourseRanking()" aria-expanded="true" title="Replier le classement">
-                            <i class="fa-solid fa-chevron-up"></i>
+                        <button aria-label="Replier le classement" id="bourse-ranking-toggle" class="bourse-ranking-toggle" onclick="toggleBourseRanking()" aria-expanded="true" title="Replier le classement">
+                            <i aria-hidden="true" class="fa-solid fa-chevron-up"></i>
                         </button>
                     </div>
                     <div id="bourse-ranking-list" class="bourse-ranking-list"></div>
@@ -1432,7 +1434,7 @@
                     <div class="wiki-search-wrap">
                         <i class="fa-solid fa-magnifying-glass wiki-search-icon"></i>
                         <input type="text" id="wiki-search-input" class="wiki-search-input" placeholder="Rechercher une page…" oninput="onWikiSearch(this.value)">
-                        <button class="btn-secondary" style="padding:6px 10px;" onclick="clearWikiSearch()"><i class="fa-solid fa-eraser"></i></button>
+                        <button aria-label="Effacer la recherche" class="btn-secondary" style="padding:6px 10px;" onclick="clearWikiSearch()"><i aria-hidden="true" class="fa-solid fa-eraser"></i></button>
                     </div>
                     <div id="wiki-admin-header" class="hidden">
                         <button class="btn-primary" onclick="openWikiCreateModal()"><i class="fa-solid fa-plus"></i> Nouvelle page</button>
@@ -1692,7 +1694,7 @@
                     <div class="article-fullscreen-kicker">Lecture intégrale</div>
                     <h3 id="articleFullscreenLabel">Article</h3>
                 </div>
-                <button type="button" class="post-detail-close" onclick="closeArticleFullscreen()"><i class="fa-solid fa-xmark"></i></button>
+                <button aria-label="Fermer l’article" type="button" class="post-detail-close" onclick="closeArticleFullscreen()"><i aria-hidden="true" class="fa-solid fa-xmark"></i></button>
             </div>
             <div id="article-fullscreen-content" class="article-fullscreen-content"></div>
         </div>
@@ -1704,7 +1706,7 @@
                     <div class="live-news-standalone-kicker">Direct</div>
                     <h3 id="live-news-standalone-title">News en direct</h3>
                 </div>
-                <button type="button" class="post-detail-close" onclick="closeStandaloneLiveNewsModal()"><i class="fa-solid fa-xmark"></i></button>
+                <button aria-label="Fermer le direct" type="button" class="post-detail-close" onclick="closeStandaloneLiveNewsModal()"><i aria-hidden="true" class="fa-solid fa-xmark"></i></button>
             </div>
             <div id="live-news-standalone-meta" class="live-news-standalone-meta"></div>
             <div id="live-news-standalone-body" class="live-news-standalone-body"></div>
@@ -1894,7 +1896,7 @@
             <div id="ombra-messages"></div>
             <div class="ombra-input-zone">
                 <input id="ombraInput" type="text" placeholder="Message chiffré..." autocomplete="off" onkeyup="if(event.key==='Enter') sendOmbraMessage()">
-                <button onclick="sendOmbraMessage()"><i class="fa-solid fa-paper-plane"></i></button>
+                <button aria-label="Envoyer le message Ombra" onclick="sendOmbraMessage()"><i aria-hidden="true" class="fa-solid fa-paper-plane"></i></button>
             </div>
         </div>
     </div>
@@ -1904,7 +1906,7 @@
         <div class="char-modal-box" onclick="event.stopPropagation()">
             <div class="char-modal-header">
                 <span id="char-modal-title" class="char-modal-title">Nouveau Personnage</span>
-                <button onclick="closeCharModal()" class="char-modal-close"><i class="fa-solid fa-xmark"></i></button>
+                <button aria-label="Fermer" onclick="closeCharModal()" class="char-modal-close"><i aria-hidden="true" class="fa-solid fa-xmark"></i></button>
             </div>
             <div class="char-modal-body">
 
@@ -1920,7 +1922,7 @@
                     <div id="create-tab-identite" class="char-tab-content active-tab">
                         <div class="char-form-row">
                             <div style="flex:1"><label class="cfl">Nom *</label><input type="text" id="newCharName" class="char-input" placeholder="Ex: John Doe"></div>
-                            <div style="flex:1"><label class="cfl">Rôle *</label><div style="display:flex;gap:6px;align-items:center;"><input type="text" id="newCharRole" class="char-input" placeholder="Ex: Journaliste" style="flex:1;"><button type="button" class="btn-secondary" style="white-space:nowrap;font-size:0.72rem;padding:5px 8px;" onclick="document.getElementById('newCharRole').value='Journaliste';"><i class="fa-solid fa-newspaper"></i></button></div></div>
+                            <div style="flex:1"><label class="cfl">Rôle *</label><div style="display:flex;gap:6px;align-items:center;"><input type="text" id="newCharRole" class="char-input" placeholder="Ex: Journaliste" style="flex:1;"><button aria-label="Rôle Journaliste" type="button" class="btn-secondary" style="white-space:nowrap;font-size:0.72rem;padding:5px 8px;" onclick="document.getElementById('newCharRole').value='Journaliste';"><i aria-hidden="true" class="fa-solid fa-newspaper"></i></button></div></div>
                         </div>
                         <label class="cfl">Avatar</label>
                         <div class="img-preview-row">
@@ -2005,7 +2007,7 @@
                     <div id="edit-tab-identite" class="char-tab-content active-tab">
                         <div class="char-form-row">
                             <div style="flex:1"><label class="cfl">Nom *</label><input type="text" id="editCharName" class="char-input" placeholder="Nom"></div>
-                            <div style="flex:1"><label class="cfl">Rôle *</label><div style="display:flex;gap:6px;align-items:center;"><input type="text" id="editCharRole" class="char-input" placeholder="Rôle" style="flex:1;"><button type="button" class="btn-secondary" style="white-space:nowrap;font-size:0.72rem;padding:5px 8px;" onclick="document.getElementById('editCharRole').value='Journaliste';"><i class="fa-solid fa-newspaper"></i></button></div></div>
+                            <div style="flex:1"><label class="cfl">Rôle *</label><div style="display:flex;gap:6px;align-items:center;"><input type="text" id="editCharRole" class="char-input" placeholder="Rôle" style="flex:1;"><button aria-label="Rôle Journaliste" type="button" class="btn-secondary" style="white-space:nowrap;font-size:0.72rem;padding:5px 8px;" onclick="document.getElementById('editCharRole').value='Journaliste';"><i aria-hidden="true" class="fa-solid fa-newspaper"></i></button></div></div>
                         </div>
                         <label class="cfl">Changer l'avatar</label>
                         <div class="img-preview-row">
@@ -2131,7 +2133,7 @@
         </div>
     </div>
 
-    <script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script>
+    <script src="https://cdn.socket.io/4.7.5/socket.io.min.js" integrity="sha384-2huaZvOR9iDzHqslqwpR87isEmrfxqyWOF7hr7BY6KG0+hVKLoEXMPUJw3ynWuhO" crossorigin="anonymous"></script>
     <script src="assets/js/render-config.js"></script>
     <script src="assets/js/api.js"></script>
     <script src="assets/js/auth.js"></script>

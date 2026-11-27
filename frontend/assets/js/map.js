@@ -46,6 +46,8 @@
   let mapRegionSelectionArmed = false;
   let selectedRegionIds = [];
   let mapCategoryFilters = loadSavedMapCategoryFilters();
+  // Référence du tableau citiesData utilisé lors du dernier binding SVG (évite de ré-injecter ~200 Ko de SVG à chaque ouverture de la vue).
+  let worldMapBoundCitiesRef = null;
 
   function normalizeLabel(value) {
     return String(value || '')
@@ -69,6 +71,7 @@
       const raw = localStorage.getItem(MAP_CATEGORY_FILTERS_STORAGE_KEY);
       if (!raw) return defaults;
       const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object') return defaults;
       return Object.keys(defaults).reduce((acc, key) => {
         acc[key] = parsed[key] !== false;
         return acc;
@@ -79,7 +82,9 @@
   }
 
   function saveMapCategoryFilters() {
-    localStorage.setItem(MAP_CATEGORY_FILTERS_STORAGE_KEY, JSON.stringify(mapCategoryFilters));
+    try {
+      localStorage.setItem(MAP_CATEGORY_FILTERS_STORAGE_KEY, JSON.stringify(mapCategoryFilters));
+    } catch (_error) { /* stockage indisponible ou plein */ }
   }
 
   function getCityByName(name) {
@@ -322,6 +327,11 @@
 
   socket.on('cities_data', () => {
     populateMapMarkerCitySelect();
+    // Les cités arrivent souvent après le premier rendu de la carte : re-lier les libellés cliquables si la carte est visible.
+    const canvas = document.getElementById('worldMapCanvas');
+    if (canvas && canvas.offsetParent !== null && canvas.dataset.mapKey && worldMapBoundCitiesRef !== citiesData) {
+      ensureWorldMapLoaded(currentWorldMapKey);
+    }
   });
 
   socket.on('map_markers_data', markers => {
@@ -413,6 +423,7 @@
     svg.removeAttribute('width');
     svg.removeAttribute('height');
     svg.setAttribute('preserveAspectRatio', 'xMidYMid meet');
+    worldMapBoundCitiesRef = citiesData;
 
     svg.querySelectorAll('a').forEach(anchor => {
       const cityName = extractCityNameFromHref(anchor.getAttribute('href'));
@@ -475,8 +486,16 @@
     renderRegionSelectionHint();
 
     if (worldMapMarkupCache[mapKey]) {
-      canvas.innerHTML = worldMapMarkupCache[mapKey];
-      bindWorldMapInteractions();
+      const alreadyMounted = canvas.dataset.mapKey === mapKey
+        && worldMapBoundCitiesRef === citiesData
+        && canvas.querySelector('svg');
+      if (alreadyMounted) {
+        renderWorldMapOverlays();
+      } else {
+        canvas.innerHTML = worldMapMarkupCache[mapKey];
+        canvas.dataset.mapKey = mapKey;
+        bindWorldMapInteractions();
+      }
       renderWorldMapMarkers();
       setWorldMapLoading(false);
       renderMapMarkerList();
@@ -494,7 +513,10 @@
       const svg = parsed.querySelector('svg#fantasyMap') || parsed.querySelector('svg');
       if (!svg) throw new Error('SVG introuvable');
       worldMapMarkupCache[mapKey] = svg.outerHTML;
+      // L'utilisateur a pu changer d'onglet pendant le chargement : ne pas écraser la carte courante.
+      if (currentWorldMapKey !== mapKey) return;
       canvas.innerHTML = worldMapMarkupCache[mapKey];
+      canvas.dataset.mapKey = mapKey;
       bindWorldMapInteractions();
       renderWorldMapMarkers();
       renderMapMarkerList();
@@ -502,9 +524,11 @@
       renderMapOverlayList();
     } catch (error) {
       console.error(error);
+      if (currentWorldMapKey !== mapKey) return;
+      delete canvas.dataset.mapKey;
       canvas.innerHTML = '<div class="rank-empty" style="padding:18px;">Impossible de charger la carte.</div>';
     } finally {
-      setWorldMapLoading(false);
+      if (currentWorldMapKey === mapKey) setWorldMapLoading(false);
     }
   }
 
@@ -544,7 +568,7 @@
       const classes = [
         'world-map-marker',
         marker.imageUrl ? 'has-image' : '',
-        marker.category ? `marker-category-${marker.category}` : '',
+        marker.category ? `marker-category-${escapeHtml(marker.category)}` : '',
         marker.category === 'breaking-news' ? 'is-breaking-news' : ''
       ].filter(Boolean).join(' ');
       return `
@@ -557,17 +581,24 @@
         >${image}</button>`;
     }).join('');
 
-    layer.querySelectorAll('.world-map-marker').forEach(button => {
-      button.addEventListener('click', event => {
-        event.preventDefault();
-        event.stopPropagation();
-        const markerId = button.getAttribute('data-marker-id');
-        const marker = getMarkerById(markerId);
-        selectMapMarker(markerId);
-        if (marker?.category === 'breaking-news' && marker.postId?._id) {
-          openFeedPostFromMarker(marker.postId._id);
-        }
-      });
+    bindWorldMapMarkerDelegation(layer);
+  }
+
+  // Un seul listener délégué sur le calque (au lieu d'un listener par marqueur recréé à chaque rendu).
+  function bindWorldMapMarkerDelegation(layer) {
+    if (!layer || layer.dataset.markerDelegation === '1') return;
+    layer.dataset.markerDelegation = '1';
+    layer.addEventListener('click', event => {
+      const button = event.target.closest('.world-map-marker');
+      if (!button || !layer.contains(button)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const markerId = button.getAttribute('data-marker-id');
+      const marker = getMarkerById(markerId);
+      selectMapMarker(markerId);
+      if (marker?.category === 'breaking-news' && marker.postId?._id) {
+        openFeedPostFromMarker(marker.postId._id);
+      }
     });
   }
 
@@ -651,7 +682,7 @@
     });
 
     getCurrentMapOverlays().slice().reverse().forEach(overlay => {
-      overlay.targetIds.forEach(targetId => {
+      (overlay.targetIds || []).forEach(targetId => {
         const element = getSvgRegionElement(targetId);
         if (!element) return;
         element.classList.add('world-map-overlay-applied');
@@ -678,7 +709,7 @@
     const currentValue = select.value;
     const options = ['<option value="">Aucune cité liée</option>'];
     [...(citiesData || [])]
-      .sort((left, right) => left.name.localeCompare(right.name))
+      .sort((left, right) => String(left?.name || '').localeCompare(String(right?.name || '')))
       .forEach(city => {
         options.push(`<option value="${escapeHtml(String(city._id))}">${escapeHtml(city.name)}</option>`);
       });
@@ -1031,10 +1062,14 @@
     const overlay = getOverlayById(overlayId);
     if (!overlay) return;
     selectedMapOverlayId = overlayId;
+    // Sans cela, le panneau d'info de la zone (renderSelectedMapMarker) n'était jamais affiché.
+    selectedMapMarkerId = null;
     selectedRegionIds = [...(overlay.targetIds || [])];
     renderRegionSelectionHint();
     renderWorldMapOverlays();
     renderMapOverlayList();
+    renderWorldMapMarkers();
+    renderSelectedMapMarker();
   };
 
   window.selectMapMarkerPublic = function selectMapMarkerPublic(markerId) {

@@ -1,6 +1,8 @@
 window.CosmosModules = window.CosmosModules || {};
 window.CosmosModules.api = { scope: 'api', mode: 'module' };
 
+const UPLOAD_TIMEOUT_MS = 120000;
+
 async function uploadToCloudinary(file, resourceType) {
 	if (!file) return null;
 	if (!resourceType) {
@@ -17,15 +19,22 @@ async function uploadToCloudinary(file, resourceType) {
 	}
 	formData.append('upload_preset', CLOUDINARY_PRESET);
 	const uploadUrl = `${CLOUDINARY_BASE_URL}/${resourceType}/upload`;
+	const controller = typeof AbortController === 'function' ? new AbortController() : null;
+	const timeoutId = controller ? setTimeout(() => controller.abort(), UPLOAD_TIMEOUT_MS) : null;
 	try {
-		const response = await fetch(uploadUrl, { method: 'POST', body: formData });
+		const response = await fetch(uploadUrl, { method: 'POST', body: formData, signal: controller ? controller.signal : undefined });
 		if (!response.ok) throw new Error(`Erreur HTTP ${response.status}`);
 		const data = await response.json();
 		return data.secure_url;
 	} catch (error) {
+		const message = error && error.name === 'AbortError'
+			? `délai dépassé (${Math.round(UPLOAD_TIMEOUT_MS / 1000)} s)`
+			: error.message;
 		console.error('Erreur Upload:', error);
-		alert(`Erreur envoi média : ${error.message}`);
+		alert(`Erreur envoi média : ${message}`);
 		return null;
+	} finally {
+		if (timeoutId) clearTimeout(timeoutId);
 	}
 }
 
@@ -79,8 +88,11 @@ function previewImg(input, previewId) {
 	reader.readAsDataURL(input.files[0]);
 }
 
+const HTML_ESCAPE_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' };
+
+// Échappe aussi les guillemets doubles : la fonction est utilisée dans des attributs (src="", title="", data-*="").
+// L'apostrophe n'est volontairement pas échappée (formatText() détecte les mentions @Nom d'Exemple après échappement).
 function escapeHtml(text) {
-	const d = document.createElement('div');
-	d.appendChild(document.createTextNode(text));
-	return d.innerHTML;
+	if (text === null || text === undefined) return '';
+	return String(text).replace(/[&<>"]/g, ch => HTML_ESCAPE_MAP[ch]);
 }
