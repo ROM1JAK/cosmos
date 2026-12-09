@@ -279,8 +279,17 @@ function renderCosmosTensionWidget() {
 function toggleCosmosTensionPanel(forceOpen) {
     if(typeof forceOpen === 'boolean') isCosmosTensionPanelOpen = forceOpen;
     else isCosmosTensionPanelOpen = !isCosmosTensionPanelOpen;
+    if(isCosmosTensionPanelOpen && typeof closeTopNavMenu === 'function') closeTopNavMenu();
     renderCosmosTensionWidget();
 }
+document.addEventListener('click', (event) => {
+    if(!isCosmosTensionPanelOpen) return;
+    const root = document.getElementById('cosmos-tension-widget');
+    if(root && !root.contains(event.target)) toggleCosmosTensionPanel(false);
+});
+document.addEventListener('keydown', (event) => {
+    if(event.key === 'Escape' && isCosmosTensionPanelOpen) toggleCosmosTensionPanel(false);
+});
 
 function renderLiveNewsTicker() {
     const root = document.getElementById('live-news-widget');
@@ -2811,6 +2820,7 @@ function setCharMpArchiveMode(enabled) {
     const liveConvo = document.getElementById('char-mp-convo');
     const archives = document.getElementById('char-mp-archives');
     if(!liveEmpty || !liveConvo || !archives) return;
+    document.querySelector('.char-mp-layout')?.classList.toggle('mp-archive-mode', enabled);
     if(enabled) {
         liveEmpty.classList.add('hidden');
         liveConvo.classList.add('hidden');
@@ -2825,7 +2835,15 @@ function setCharMpArchiveMode(enabled) {
     } else {
         liveConvo.classList.add('hidden');
         liveEmpty.classList.remove('hidden');
+        showCharMpList();
     }
+}
+// Mobile : la liste des conversations et le fil s'affichent l'un après l'autre (plein écran).
+function showCharMpList() {
+    document.querySelector('.char-mp-layout')?.classList.remove('mp-show-thread');
+}
+function showCharMpThread() {
+    document.querySelector('.char-mp-layout')?.classList.add('mp-show-thread');
 }
 function hideCharMpTypingUI() {
     const mainTyping = document.getElementById('char-mp-typing');
@@ -3195,6 +3213,7 @@ function openCharMpConvo(key) {
     const conv = getCharMpConversation(key);
     if(!conv) return;
     conv.unread = false;
+    showCharMpThread();
     hydrateCharMpHeader(conv);
     renderCharMpSidebar();
     renderCharMpThread(key, 'bottom');
@@ -3233,6 +3252,7 @@ function openCharMpArchivePage() {
     renderArchivedCharMpList();
 }
 function closeCharMpArchivePage() {
+    document.getElementById('char-mp-archives')?.classList.remove('archive-thread-open');
     setCharMpArchiveMode(false);
     renderCharMpSidebar();
 }
@@ -3246,10 +3266,14 @@ function openArchivedCharMpConvo(key) {
     conv.total = 0;
     document.getElementById('char-mp-archive-empty').classList.add('hidden');
     document.getElementById('char-mp-archive-thread').classList.remove('hidden');
+    document.getElementById('char-mp-archives')?.classList.add('archive-thread-open');
     document.getElementById('char-mp-archive-thread-title').textContent = `${conv.myChar.name} -> ${conv.otherChar.name}`;
     document.getElementById('char-mp-archive-thread-meta').textContent = 'Archives paginées';
     renderArchivedCharMpList();
     socket.emit('request_archived_char_dm_history', { senderCharId: conv.myChar._id, targetCharId: conv.otherChar._id, page: 0 });
+}
+function closeArchivedCharMpThread() {
+    document.getElementById('char-mp-archives')?.classList.remove('archive-thread-open');
 }
 function loadMoreArchivedCharMpMessages() {
     if(!charMpArchiveCurrentKey) return;

@@ -31,22 +31,22 @@
             </button>
         </div>
         <div class="nav-links" id="top-nav-links">
-            <button class="nav-btn" id="btn-view-accueil" onclick="switchView('accueil')"><i class="fa-solid fa-house"></i><span class="nav-label"> Accueil</span></button>
-            <button class="nav-btn" id="btn-view-reseau" onclick="switchView('reseau')" style="position:relative;">
+            <button title="Accueil" class="nav-btn" id="btn-view-accueil" onclick="switchView('accueil')"><i class="fa-solid fa-house"></i><span class="nav-label"> Accueil</span></button>
+            <button title="Réseau" class="nav-btn" id="btn-view-reseau" onclick="switchView('reseau')" style="position:relative;">
                 <i class="fa-solid fa-network-wired"></i><span class="nav-label"> Réseau</span>
                 <span id="reseau-nav-badge" class="nav-unread-dot hidden"></span>
             </button>
-            <button class="nav-btn" id="btn-view-presse" onclick="switchView('presse')" style="position:relative;"><i class="fa-solid fa-newspaper"></i><span class="nav-label"> Presse</span><span id="presse-badge" class="nav-unread-dot hidden"></span></button>
-            <button class="nav-btn" id="btn-view-actualites" onclick="switchView('actualites')">
+            <button title="Presse" class="nav-btn" id="btn-view-presse" onclick="switchView('presse')" style="position:relative;"><i class="fa-solid fa-newspaper"></i><span class="nav-label"> Presse</span><span id="presse-badge" class="nav-unread-dot hidden"></span></button>
+            <button title="Actualités" class="nav-btn" id="btn-view-actualites" onclick="switchView('actualites')">
                 <i class="fa-solid fa-calendar-days"></i><span class="nav-label"> Actualités</span>
                 <span id="actu-badge" class="nav-unread-dot hidden"></span>
             </button>
-            <button class="nav-btn" id="btn-view-cites" onclick="switchView('cites')"><i class="fa-solid fa-city"></i><span class="nav-label"> Cités</span></button>
-            <button class="nav-btn" id="btn-view-map" onclick="switchView('map')"><i class="fa-solid fa-map-location-dot"></i><span class="nav-label"> Map</span></button>
-            <button class="nav-btn" id="btn-view-bourse" onclick="switchView('bourse')"><i class="fa-solid fa-chart-line"></i><span class="nav-label"> Bourse</span></button>
-            <button class="nav-btn" id="btn-view-wiki" onclick="switchView('wiki')"><i class="fa-solid fa-book-open"></i><span class="nav-label"> Wiki</span></button>
-            <button class="nav-btn" id="btn-view-mes-persos" onclick="switchView('mes-persos')"><i class="fa-solid fa-id-card"></i><span class="nav-label"> Mes Persos</span></button>
-            <button class="nav-btn hidden" id="btn-view-admin" onclick="switchView('admin')"><i class="fa-solid fa-shield-halved"></i><span class="nav-label"> Admin</span></button>
+            <button title="Cités" class="nav-btn" id="btn-view-cites" onclick="switchView('cites')"><i class="fa-solid fa-city"></i><span class="nav-label"> Cités</span></button>
+            <button title="Map" class="nav-btn" id="btn-view-map" onclick="switchView('map')"><i class="fa-solid fa-map-location-dot"></i><span class="nav-label"> Map</span></button>
+            <button title="Bourse" class="nav-btn" id="btn-view-bourse" onclick="switchView('bourse')"><i class="fa-solid fa-chart-line"></i><span class="nav-label"> Bourse</span></button>
+            <button title="Wiki" class="nav-btn" id="btn-view-wiki" onclick="switchView('wiki')"><i class="fa-solid fa-book-open"></i><span class="nav-label"> Wiki</span></button>
+            <button title="Mes Persos" class="nav-btn" id="btn-view-mes-persos" onclick="switchView('mes-persos')"><i class="fa-solid fa-id-card"></i><span class="nav-label"> Mes Persos</span></button>
+            <button title="Admin" class="nav-btn hidden" id="btn-view-admin" onclick="switchView('admin')"><i class="fa-solid fa-shield-halved"></i><span class="nav-label"> Admin</span></button>
             <button class="nav-btn" id="btn-global-search" onclick="openGlobalSearch()" title="Recherche globale">
                 <i class="fa-solid fa-magnifying-glass"></i>
                 <span class="nav-label"> Recherche</span>
@@ -55,6 +55,30 @@
                 <i aria-hidden="true" class="fa-solid fa-bell"></i>
                 <span id="notif-badge" class="hidden"></span>
             </button>
+        </div>
+        <div id="cosmos-tension-widget" class="cosmos-tension-widget hidden" aria-live="polite">
+            <button type="button" id="cosmos-tension-fab" class="cosmos-tension-fab" onclick="toggleCosmosTensionPanel()" aria-expanded="false" aria-controls="cosmos-tension-panel" title="Tension du Cosmos">
+                <span class="cosmos-tension-ring"></span>
+                <span class="cosmos-tension-planet" aria-hidden="true">
+                    <span class="cosmos-tension-core"></span>
+                </span>
+                <span class="cosmos-tension-reading">
+                    <span class="cosmos-tension-label">Tension</span>
+                    <strong id="cosmos-tension-value" class="cosmos-tension-value">0%</strong>
+                </span>
+            </button>
+            <div id="cosmos-tension-panel" class="cosmos-tension-panel hidden" role="dialog" aria-label="Tension du Cosmos">
+                <div class="cosmos-tension-panel-head">
+                    <div>
+                        <strong id="cosmos-tension-level">Relativement calme</strong>
+                        <div id="cosmos-tension-risk" class="cosmos-tension-risk">Risque de conflit faible</div>
+                    </div>
+                    <button type="button" class="btn-secondary" onclick="toggleCosmosTensionPanel(false)">Fermer</button>
+                </div>
+                <p id="cosmos-tension-summary" class="cosmos-tension-summary"></p>
+                <div id="cosmos-tension-factors" class="cosmos-tension-factors"></div>
+                <div id="cosmos-tension-updated" class="cosmos-tension-updated"></div>
+            </div>
         </div>
     </nav>
 
@@ -644,6 +668,7 @@
 
                                         <!-- Header de la conv : mon perso → cible -->
                                         <div class="char-mp-convo-header">
+                                            <button type="button" class="char-mp-back-btn" onclick="showCharMpList()" aria-label="Retour aux conversations" title="Retour aux conversations"><i aria-hidden="true" class="fa-solid fa-arrow-left"></i></button>
                                             <div class="char-mp-header-mine">
                                                 <img id="mpMySenderAvatar" src="" alt="" class="char-mp-header-avatar char-mp-avatar-mine">
                                                 <div class="char-mp-header-info">
@@ -683,7 +708,7 @@
                                                 <div class="char-mp-archives-title"><i class="fa-solid fa-box-archive"></i> Messages archivés</div>
                                                 <div class="char-mp-archives-subtitle">Consultation à la demande pour garder le réseau fluide</div>
                                             </div>
-                                            <button class="btn-secondary" onclick="closeCharMpArchivePage()">Retour aux conversations</button>
+                                            <button class="btn-secondary char-mp-archives-close" onclick="closeCharMpArchivePage()"><i aria-hidden="true" class="fa-solid fa-arrow-left"></i><span> Retour aux conversations</span></button>
                                         </div>
                                         <div class="char-mp-archives-layout">
                                             <div class="char-mp-archive-sidebar">
@@ -697,7 +722,8 @@
                                                 </div>
                                                 <div id="char-mp-archive-thread" class="hidden char-mp-archive-thread">
                                                     <div class="char-mp-archive-thread-header">
-                                                        <div>
+                                                        <button type="button" class="char-mp-back-btn" onclick="closeArchivedCharMpThread()" aria-label="Retour aux archives" title="Retour aux archives"><i aria-hidden="true" class="fa-solid fa-arrow-left"></i></button>
+                                                        <div class="char-mp-archive-thread-info">
                                                             <div id="char-mp-archive-thread-title" class="char-mp-header-name"></div>
                                                             <div id="char-mp-archive-thread-meta" class="char-mp-header-role"></div>
                                                         </div>
@@ -2100,31 +2126,6 @@
                 <button onclick="unsavedCancel()" class="btn-secondary" style="flex:1;max-width:140px;"><i class="fa-solid fa-arrow-left"></i> Rester</button>
                 <button onclick="unsavedConfirm()" class="btn-primary" style="flex:1;max-width:140px;background:var(--danger);border-color:var(--danger);"><i class="fa-solid fa-door-open"></i> Quitter</button>
             </div>
-        </div>
-    </div>
-
-    <div id="cosmos-tension-widget" class="cosmos-tension-widget hidden" aria-live="polite">
-        <button type="button" id="cosmos-tension-fab" class="cosmos-tension-fab" onclick="toggleCosmosTensionPanel()" aria-expanded="false">
-            <span class="cosmos-tension-ring"></span>
-            <span class="cosmos-tension-planet" aria-hidden="true">
-                <span class="cosmos-tension-core"></span>
-            </span>
-            <span class="cosmos-tension-reading">
-                <span class="cosmos-tension-label">Tension du Cosmos</span>
-                <strong id="cosmos-tension-value" class="cosmos-tension-value">0%</strong>
-            </span>
-        </button>
-        <div id="cosmos-tension-panel" class="cosmos-tension-panel hidden">
-            <div class="cosmos-tension-panel-head">
-                <div>
-                    <strong id="cosmos-tension-level">Relativement calme</strong>
-                    <div id="cosmos-tension-risk" class="cosmos-tension-risk">Risque de conflit faible</div>
-                </div>
-                <button type="button" class="btn-secondary" onclick="toggleCosmosTensionPanel(false)">Fermer</button>
-            </div>
-            <p id="cosmos-tension-summary" class="cosmos-tension-summary"></p>
-            <div id="cosmos-tension-factors" class="cosmos-tension-factors"></div>
-            <div id="cosmos-tension-updated" class="cosmos-tension-updated"></div>
         </div>
     </div>
 

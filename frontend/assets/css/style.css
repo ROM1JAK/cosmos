@@ -987,11 +987,6 @@ body[data-theme="ombra"] { --accent: #7c3aed; --accent-glow: rgba(124,58,237,0.3
 @media (max-width: 768px) {
     #main-view-wrapper { padding-bottom: 0; }
     .presse-live-compose-row { flex-direction: column; align-items: stretch; }
-    .cosmos-tension-widget { left: 12px; bottom: calc(env(safe-area-inset-bottom, 0px) + 86px); }
-    .cosmos-tension-fab { min-height: 52px; padding-right: 12px; }
-    .cosmos-tension-label { font-size: 0.62rem; }
-    .cosmos-tension-value { font-size: 0.96rem; }
-    .cosmos-tension-panel { width: min(320px, calc(100vw - 24px)); }
     .live-news-widget { right: 12px; bottom: calc(env(safe-area-inset-bottom, 0px) + 86px); }
     .live-news-fab { min-height: 44px; padding: 0 12px; }
     .live-news-item-title { max-width: 58vw; }
@@ -1347,8 +1342,6 @@ body[data-alert="blue"]   { outline: 3px solid rgba(59,130,246,0.25); outline-of
     .char-mp-archive-btn { padding-inline: 0; }
     .char-mp-group-header { justify-content: center; }
     .char-mp-conv-item { justify-content: center; }
-    .char-mp-archives-layout { grid-template-columns: 1fr; }
-    .char-mp-archive-sidebar { max-height: 180px; border-right: none; border-bottom: 1px solid var(--border); }
     .cmp-block { max-width: 100%; }
 }
 
@@ -4054,3 +4047,135 @@ body.auth-locked > *:not(#login-modal):not(script) { display: none !important; }
 .auth-gate-error { color: #da373c; margin: 10px 0 0; text-align: center; }
 .auth-gate-hint { font-size: 0.8rem; color: var(--text-muted, #a0a3ab); margin: 12px 0 0; text-align: center; }
 .auth-gate-loading { padding: 16px 0; color: var(--text-muted, #a0a3ab); }
+
+/* ==================== TENSION DU COSMOS — dans la barre de navigation ==================== */
+#top-nav .cosmos-tension-widget {
+    position: relative;
+    left: auto; bottom: auto;
+    flex-shrink: 0;
+    margin-left: 8px;
+    z-index: 440;
+    display: flex;
+    align-items: center;
+}
+#top-nav .cosmos-tension-widget.hidden { display: none; }
+#top-nav .cosmos-tension-fab {
+    min-height: 0;
+    height: 38px;
+    gap: 8px;
+    padding: 3px 12px 3px 4px;
+    box-shadow: 0 0 0 1px rgba(255,255,255,0.02), 0 6px 16px rgba(0,0,0,0.22);
+}
+#top-nav .cosmos-tension-fab:hover { border-color: rgba(255,255,255,0.22); }
+#top-nav .cosmos-tension-fab:focus-visible { outline: 2px solid var(--accent-soft); outline-offset: 2px; }
+#top-nav .cosmos-tension-ring { width: 32px; height: 32px; left: 3px; top: 50%; transform: translateY(-50%); }
+#top-nav .cosmos-tension-planet { width: 26px; height: 26px; margin-left: 3px; }
+#top-nav .cosmos-tension-planet::before { width: 10px; height: 6px; top: 7px; left: 5px; }
+#top-nav .cosmos-tension-planet::after { width: 8px; height: 5px; bottom: 6px; right: 5px; }
+#top-nav .cosmos-tension-reading { flex-direction: row; align-items: baseline; gap: 6px; }
+#top-nav .cosmos-tension-label { font-size: 0.62rem; }
+#top-nav .cosmos-tension-value { font-size: 0.9rem; }
+#top-nav .cosmos-tension-panel {
+    position: absolute;
+    top: calc(100% + 10px);
+    right: 0;
+    width: min(360px, calc(100vw - 24px));
+    max-height: calc(100dvh - var(--nav-height) - 24px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    animation: dropdownIn 0.18s ease;
+    transform-origin: top right;
+}
+/* Écrans moyens : on garde juste la planète + le pourcentage */
+@media (max-width: 1280px) {
+    #top-nav .cosmos-tension-label { display: none; }
+}
+/* Ordi étroit / tablette paysage : les libellés des onglets étaient tronqués → icônes seules (titre au survol) */
+@media (min-width: 769px) and (max-width: 1240px) {
+    #top-nav .nav-links .nav-btn .nav-label { display: none; }
+    #top-nav .nav-links .nav-btn i { margin-right: 0; font-size: 1.02rem; }
+    #top-nav .nav-links .nav-btn { padding: 9px 13px; }
+    #top-nav .nav-links { gap: 4px; }
+}
+
+/* ==================== ARCHIVES MP — défilement ==================== */
+/* La grille n'avait pas de ligne bornée : son contenu débordait (coupé par overflow:hidden) au lieu de défiler. */
+.char-mp-archives { overflow: hidden; }
+.char-mp-archives-layout { grid-template-rows: minmax(0, 1fr); overflow: hidden; }
+.char-mp-archive-sidebar { min-height: 0; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; }
+.char-mp-archive-main { min-height: 0; overflow: hidden; }
+.char-mp-archive-thread-header { flex-shrink: 0; }
+.char-mp-archive-thread-info { min-width: 0; flex: 1; }
+.char-mp-archive-messages { min-height: 0; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; }
+.char-mp-back-btn { display: none; }
+
+/* ==================== MP — téléphone : liste puis conversation, en plein écran ==================== */
+@media (max-width: 768px) {
+    .char-mp-back-btn {
+        display: inline-flex; align-items: center; justify-content: center;
+        width: 40px; height: 40px; flex-shrink: 0;
+        border-radius: 12px; border: 1px solid var(--border);
+        background: rgba(255,255,255,0.04); color: white; cursor: pointer;
+    }
+    .char-mp-back-btn:active { background: var(--bg-hover); }
+
+    /* Liste des conversations : pleine largeur, noms visibles */
+    .char-mp-layout .char-mp-sidebar { width: 100%; border-right: none; }
+    .char-mp-layout .char-mp-main { display: none; }
+    .char-mp-layout.mp-show-thread .char-mp-sidebar,
+    .char-mp-layout.mp-archive-mode .char-mp-sidebar { display: none; }
+    .char-mp-layout.mp-show-thread .char-mp-main,
+    .char-mp-layout.mp-archive-mode .char-mp-main { display: flex; }
+    .char-mp-layout .char-mp-sidebar-header span { display: inline; }
+    .char-mp-layout .char-mp-sidebar-header { justify-content: flex-start; }
+    .char-mp-layout .char-mp-sidebar-actions { grid-template-columns: 1fr 1fr; padding: 10px 10px 4px; }
+    .char-mp-layout .char-mp-new-btn,
+    .char-mp-layout .char-mp-archive-btn { font-size: 0.8rem; min-height: 42px; padding: 8px 10px; }
+    .char-mp-layout .char-mp-new-btn i,
+    .char-mp-layout .char-mp-archive-btn i { font-size: 0.9rem; }
+    .char-mp-layout .char-mp-group-info,
+    .char-mp-layout .char-mp-conv-info { display: flex; }
+    .char-mp-layout .char-mp-group-convos { display: block; padding-left: 20px; }
+    .char-mp-layout .char-mp-group-header { justify-content: flex-start; }
+    .char-mp-layout .char-mp-conv-item { justify-content: flex-start; min-height: 48px; }
+
+    /* En-tête de conversation compact */
+    .char-mp-convo-header { padding: 8px 10px; gap: 8px; }
+    .char-mp-header-mine { flex: 0 0 auto; }
+    .char-mp-header-mine .char-mp-header-info { display: none; }
+    .char-mp-header-arrow { font-size: 0.75rem; }
+    .char-mp-header-theirs { justify-content: flex-start; }
+    .char-mp-header-theirs .char-mp-header-info { text-align: left !important; }
+    .char-mp-header-btn { margin-left: 0; font-size: 0; padding: 0; width: 40px; height: 40px; display: inline-flex; align-items: center; justify-content: center; }
+    .char-mp-header-btn i { font-size: 0.95rem; margin: 0; }
+    .char-mp-messages { padding: 12px; }
+
+    /* Archives : liste OU fil, chacun en plein écran */
+    .char-mp-archives-header { padding: 10px 12px; }
+    .char-mp-archives-subtitle { display: none; }
+    .char-mp-archives-close { white-space: nowrap; }
+    .char-mp-archives-close span { display: none; }
+    .char-mp-archives-close { width: 40px; height: 40px; padding: 0; display: inline-flex; align-items: center; justify-content: center; order: -1; }
+    .char-mp-archives-header { justify-content: flex-start; }
+    .char-mp-archives-layout { grid-template-columns: 1fr; }
+    .char-mp-archive-sidebar { border-right: none; }
+    .char-mp-archive-main { display: none; }
+    .char-mp-archives.archive-thread-open .char-mp-archive-sidebar { display: none; }
+    .char-mp-archives.archive-thread-open .char-mp-archive-main { display: flex; }
+    .char-mp-archive-thread-header { padding: 8px 10px; gap: 8px; justify-content: flex-start; }
+    #char-mp-archive-more { margin-left: auto; font-size: 0.75rem; padding: 8px 10px; white-space: nowrap; }
+}
+
+/* ==================== NAV — téléphone : [compte] [tension] [menu] ==================== */
+@media (max-width: 768px) {
+    #top-nav .nav-bar-row { display: contents; }
+    #top-nav #btn-nav-account { order: 0; max-width: none; }
+    #top-nav .cosmos-tension-widget { order: 1; margin-left: 0; position: static; }
+    #top-nav .nav-hamburger-btn { order: 2; flex-shrink: 0; }
+    #top-nav .cosmos-tension-fab { height: 40px; padding-right: 10px; }
+    #top-nav .cosmos-tension-panel { top: calc(100% + 8px); left: 10px; right: 10px; width: auto; }
+}
+@media (max-width: 360px) {
+    #top-nav .cosmos-tension-fab { padding-right: 4px; }
+    #top-nav .cosmos-tension-reading { display: none; }
+}
