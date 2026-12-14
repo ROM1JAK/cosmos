@@ -4179,3 +4179,201 @@ body.auth-locked > *:not(#login-modal):not(script) { display: none !important; }
     #top-nav .cosmos-tension-fab { padding-right: 4px; }
     #top-nav .cosmos-tension-reading { display: none; }
 }
+
+/* ==================== RÉSEAU — barre d'onglets toujours visible ==================== */
+/* Remplace l'ancien rail latéral repliable (poignée + 2 clics) */
+#view-reseau .reseau-rail-handle,
+#view-reseau .reseau-tab-toggle { display: none !important; }
+#view-reseau { --reseau-mobile-bottom-clearance: 0px !important; }
+#view-reseau .reseau-tabbar {
+    position: relative;
+    top: auto; left: auto; bottom: auto;
+    width: auto; max-height: none;
+    transform: none; opacity: 1; pointer-events: auto;
+    flex-direction: row;
+    justify-content: center;
+    gap: 6px;
+    padding: 8px 12px;
+    margin: 0;
+    border: none;
+    border-bottom: 1px solid var(--border);
+    border-radius: 0;
+    background: rgba(14,15,19,0.96);
+    box-shadow: none;
+    overflow: visible;
+    z-index: 60;
+    order: 0;
+}
+#view-reseau .reseau-panel { order: 1; }
+#view-reseau .reseau-tab {
+    width: auto;
+    min-width: 0;
+    min-height: 40px;
+    padding: 8px 18px;
+    gap: 8px;
+    justify-content: center;
+    border-radius: 999px;
+    font-size: 0.86rem;
+}
+#view-reseau .reseau-tab i { font-size: 0.95rem; }
+#view-reseau .reseau-tab-badge { position: static; margin-left: 2px; border-color: transparent; }
+
+/* Téléphone : barre fixe en bas, comme une appli */
+@media (max-width: 768px) {
+    #view-reseau .reseau-tabbar {
+        order: 2;
+        justify-content: space-around;
+        gap: 0;
+        padding: 4px 6px calc(env(safe-area-inset-bottom, 0px) + 4px);
+        border-bottom: none;
+        border-top: 1px solid var(--border);
+        flex-shrink: 0;
+    }
+    #view-reseau .reseau-tab {
+        flex: 1 1 0;
+        flex-direction: column;
+        gap: 2px;
+        min-height: 52px;
+        padding: 6px 4px;
+        border-radius: 12px;
+        font-size: 0.68rem;
+        border: none;
+        background: transparent;
+    }
+    #view-reseau .reseau-tab.active { background: transparent; box-shadow: none; }
+    #view-reseau .reseau-tab.active i { color: var(--accent); }
+    #view-reseau .reseau-tab i { font-size: 1.15rem; }
+    #view-reseau .reseau-tab-badge {
+        position: absolute; top: 4px; left: calc(50% + 6px); right: auto; margin: 0;
+        border: 2px solid var(--bg-primary);
+    }
+    /* la barre du bas remplace l'espace réservé à l'ancienne poignée */
+    #view-reseau #reseau-panel-chat,
+    #view-reseau #reseau-panel-mp { padding-bottom: 0; }
+    #view-reseau #input-wrapper,
+    #view-reseau .char-mp-input-bar { padding-bottom: 10px; }
+}
+
+/* Menu ☰ (téléphone) : raccourcis Chat / Flux / MP sous « Réseau » */
+.nav-sublinks { display: none; }
+@media (max-width: 768px) {
+    #top-nav.nav-open .nav-sublinks {
+        display: flex;
+        justify-content: center;
+        flex-wrap: wrap;
+        gap: 6px;
+        margin: 0 0 6px;
+    }
+    .nav-subbtn {
+        display: inline-flex; align-items: center; gap: 6px;
+        min-height: 36px; padding: 6px 12px;
+        background: rgba(255,255,255,0.04); border: 1px solid var(--border); border-radius: 999px;
+        color: var(--text-muted); font-family: var(--font-main); font-size: 0.8rem; font-weight: 600;
+        cursor: pointer;
+    }
+    .nav-subbtn:hover, .nav-subbtn:active { background: var(--bg-tertiary); color: white; }
+}
+
+/* ==================== LECTEUR D'ARTICLE — les fenêtres ouvertes depuis la lecture passent devant ==================== */
+/* Le lecteur plein écran est à z-index 520 ; la fenêtre « Modifier l'article » (200) s'ouvrait derrière. */
+body.article-reader-open .modal-overlay:not(.article-fullscreen-modal):not(#live-news-standalone-modal) { z-index: 600; }
+body.article-reader-open #profile-slide-panel,
+body.article-reader-open .city-detail-panel { z-index: 610; }
+
+/* ==================== PRESSE — grille de cases ==================== */
+.presse-container { max-width: 1200px; }
+.presse-container > :not(.presse-toolbar):not(#presse-stream) { width: 100%; max-width: 760px; align-self: center; box-sizing: border-box; }
+#presse-stream.presse-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+    gap: 14px;
+    align-items: stretch;
+}
+#presse-stream.presse-grid > div:not(.presse-tile) { grid-column: 1 / -1; }
+.presse-tile {
+    --tile-accent: var(--accent);
+    --tile-cat: var(--text-muted);
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    min-height: 168px;
+    padding: 14px 14px 12px 16px;
+    text-align: left;
+    font-family: var(--font-main);
+    color: white;
+    background: linear-gradient(180deg, rgba(255,255,255,0.035), rgba(255,255,255,0.012)), var(--bg-secondary);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    cursor: pointer;
+    overflow: hidden;
+    transition: border-color 0.18s, transform 0.18s, box-shadow 0.18s, background 0.18s;
+}
+.presse-tile::before {
+    content: '';
+    position: absolute; left: 0; top: 0; bottom: 0; width: 4px;
+    background: var(--tile-accent);
+    opacity: 0.85;
+}
+.presse-tile:hover { border-color: rgba(255,255,255,0.16); transform: translateY(-2px); box-shadow: 0 10px 26px rgba(0,0,0,0.3); }
+.presse-tile:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.presse-tile-tags { display: flex; flex-wrap: wrap; gap: 6px; }
+.presse-tile-cat,
+.presse-tile-une {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 3px 8px;
+    border-radius: 999px;
+    font-size: 0.64rem; font-weight: 800; letter-spacing: 0.07em; text-transform: uppercase;
+    color: var(--tile-cat);
+    background: color-mix(in srgb, var(--tile-cat) 14%, transparent);
+    border: 1px solid color-mix(in srgb, var(--tile-cat) 30%, transparent);
+}
+.presse-tile-une { --tile-cat: #e2b04a; }
+.presse-tile.is-headline.presse-cat-article .presse-tile-cat { display: none; }
+.presse-tile-title {
+    margin: 0;
+    font-family: var(--font-display);
+    font-size: 1.02rem; font-weight: 700; line-height: 1.3;
+    color: white;
+    display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
+    overflow-wrap: anywhere;
+}
+.presse-tile-meta { margin-top: auto; display: flex; flex-direction: column; gap: 6px; }
+.presse-tile-author { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.presse-tile-avatar { width: 26px; height: 26px; border-radius: 50%; object-fit: cover; flex-shrink: 0; background: var(--bg-tertiary); }
+.presse-tile-author-text { display: flex; flex-direction: column; min-width: 0; }
+.presse-tile-name, .presse-tile-journal { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.presse-tile-name { font-size: 0.8rem; font-weight: 600; color: #e6e6ea; }
+.presse-tile-journal { font-size: 0.7rem; color: var(--text-muted); }
+.presse-tile-date { font-size: 0.7rem; color: var(--text-dim, #777); font-variant-numeric: tabular-nums; }
+
+/* À la une : case dorée en haut à gauche */
+.presse-tile.is-headline {
+    --tile-accent: #e2b04a;
+    border-color: rgba(226,176,74,0.55);
+    background: radial-gradient(circle at top right, rgba(226,176,74,0.16), transparent 55%), var(--bg-secondary);
+    box-shadow: 0 0 0 1px rgba(226,176,74,0.25), 0 10px 30px rgba(226,176,74,0.08);
+}
+.presse-tile.is-headline .presse-tile-title { font-size: 1.12rem; }
+
+/* Couleurs par catégorie */
+.presse-cat-urgent    { --tile-cat: #ff5c5c; }
+.presse-cat-flash     { --tile-cat: #ff9f43; }
+.presse-cat-officiel  { --tile-cat: #5aa9ff; }
+.presse-cat-enquete   { --tile-cat: #b18cff; }
+.presse-cat-economie  { --tile-cat: #3ecf8e; }
+.presse-cat-chronique { --tile-cat: #4dd0e1; }
+.presse-cat-interview { --tile-cat: #f06292; }
+.presse-cat-pub       { --tile-cat: #e2c14a; }
+.presse-cat-forbidden { --tile-cat: #ff4d4d; --tile-accent: #b31217; }
+.presse-cat-article   { --tile-cat: #a0a3ad; }
+
+@media (max-width: 600px) {
+    #presse-stream.presse-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+    .presse-tile { min-height: 150px; padding: 11px 10px 10px 13px; gap: 8px; border-radius: 14px; }
+    .presse-tile-title { font-size: 0.9rem; -webkit-line-clamp: 4; }
+    .presse-tile.is-headline { grid-column: 1 / -1; min-height: 0; }
+    .presse-tile.is-headline .presse-tile-title { font-size: 1.05rem; }
+    .presse-tile-cat, .presse-tile-une { font-size: 0.58rem; padding: 2px 6px; }
+    .presse-tile-avatar { width: 22px; height: 22px; }
+}
