@@ -233,6 +233,7 @@ function renderCosmosTensionWidget() {
     const factors = document.getElementById('cosmos-tension-factors');
     const updated = document.getElementById('cosmos-tension-updated');
     if(!root || !fab || !panel || !value || !level || !risk || !summary || !factors || !updated) return;
+    if(typeof updateTensionAlert === 'function') updateTensionAlert(cosmosTensionCache);
     if(!cosmosTensionCache || typeof cosmosTensionCache.value !== 'number') {
         root.classList.add('hidden');
         panel.classList.add('hidden');
@@ -281,6 +282,7 @@ function toggleCosmosTensionPanel(forceOpen) {
     else isCosmosTensionPanelOpen = !isCosmosTensionPanelOpen;
     if(isCosmosTensionPanelOpen && typeof closeTopNavMenu === 'function') closeTopNavMenu();
     renderCosmosTensionWidget();
+    if(isCosmosTensionPanelOpen && typeof requestTensionHistory === 'function') requestTensionHistory();
 }
 document.addEventListener('click', (event) => {
     if(!isCosmosTensionPanelOpen) return;
@@ -1264,6 +1266,9 @@ function openTimelineTarget(view, data = {}) {
     }
     if(view === 'feed' && data.postId) {
         setTimeout(() => openPostDetail(String(data.postId)), 120);
+    }
+    if(view === 'presse' && data.articleId && typeof openArticleById === 'function') {
+        setTimeout(() => openArticleById(String(data.articleId)), 120);
     }
 }
 
@@ -3475,6 +3480,7 @@ socket.on('receive_char_dm', (msg) => {
         renderCharDmModalMessages(renderMode);
     }
     if(notificationsEnabled && msg.ownerId !== PLAYER_ID) notifSound.play().catch(() => {});
+    if(msg.ownerId !== PLAYER_ID && typeof notifyIncomingCharMp === 'function') notifyIncomingCharMp(msg, key, conv);
 });
 socket.on('char_dm_archived', ({ senderCharId, targetCharId }) => {
     const possibleKeys = [mpKey(String(senderCharId), String(targetCharId)), mpKey(String(targetCharId), String(senderCharId))];
@@ -5299,7 +5305,9 @@ function submitArticle() {
     const journalLogo = document.getElementById('presseJournalLogo').value.trim();
     const urgencyLevel = document.getElementById('presseUrgency').value || null;
     const isPresseP = document.getElementById('presseIsPub')?.checked;
-    const pressePubId = isPresseP ? document.getElementById('pressePubStockId')?.value : null;
+    const isMarketNews = !isPresseP && (urgencyLevel === 'economie' || urgencyLevel === 'urgent');
+    const pressePubId = (isPresseP || isMarketNews) ? document.getElementById('pressePubStockId')?.value : null;
+    const marketDirection = isMarketNews && pressePubId ? (document.getElementById('presseMarketDirection')?.value || '') : '';
     const linkedStock = pressePubId ? stocksData.find(stock => String(stock._id) === String(pressePubId)) : null;
     if(!title && !contentText) return alert("Article vide.");
     const char = currentPresseCharId ? myCharacters.find(c => c._id === currentPresseCharId) : null;
@@ -5350,7 +5358,8 @@ function submitArticle() {
         isArticle: true, poll: null,
         isSponsored: !!isPresseP,
         linkedStockId: pressePubId || '',
-        linkedCompanyName: linkedStock?.companyName || ''
+        linkedCompanyName: linkedStock?.companyName || '',
+        marketDirection
     };
 
     socket.emit('create_post', articleData);
@@ -5364,7 +5373,9 @@ function submitArticle() {
     document.getElementById('presseMediaUrl').value = '';
     document.getElementById('presseMediaFile').value = '';
     document.getElementById('presseUrgency').value = '';
-    const presseP = document.getElementById('presseIsPub'); if(presseP) { presseP.checked = false; togglePressePubSelect(); }
+    const presseP = document.getElementById('presseIsPub'); if(presseP) { presseP.checked = false; }
+    const presseDir = document.getElementById('presseMarketDirection'); if(presseDir) presseDir.value = '';
+    togglePressePubSelect();
     hydrateArticleThemeChoices(journalLogo, 'presseContentEditor', currentPresseTheme || DEFAULT_ARTICLE_THEME);
     updatePresseComposerUX();
     updatePresseLiveToggleUI();
@@ -5556,8 +5567,10 @@ function getVisiblePresseArticles() {
 }
 
 function openArticleFullscreen(postId) {
-    const post = getVisiblePresseArticles().find(item => String(item._id) === String(postId));
+    const post = getVisiblePresseArticles().find(item => String(item._id) === String(postId))
+        || (typeof getExtraArticle === 'function' ? getExtraArticle(postId) : null);
     if(!post) return;
+    if(typeof onArticleOpened === 'function') onArticleOpened(post);
     const { titleText } = parseArticleContent(post.content || '');
     addRecentActivity({ type: 'article', id: postId, label: titleText || post.journalName || 'Article', meta: post.journalName || post.authorName || 'Presse' });
     currentArticleFullscreenId = String(postId);
@@ -5575,6 +5588,7 @@ function closeArticleFullscreen() {
     currentArticleFullscreenId = null;
     document.getElementById('article-fullscreen-modal')?.classList.add('hidden');
     document.body.classList.remove('article-reader-open');
+    if(typeof onArticleClosed === 'function') onArticleClosed();
 }
 
 function toggleHeadline(postId, value) {
@@ -5587,6 +5601,8 @@ function loadPresse() { socket.emit('request_presse'); }
 function renderPresseStream() {
     const c = document.getElementById('presse-stream');
     if(!c) return;
+    const journalBtn = document.getElementById('presse-journal-page-btn');
+    if(journalBtn) journalBtn.classList.toggle('hidden', !presseJournalFilter || !presseArticlesCache.some(a => (a.journalName || '').trim().toLowerCase() === presseJournalFilter));
     c.innerHTML = '';
     const articles = getVisiblePresseArticles();
     if(articles.length === 0) {
@@ -5596,7 +5612,22 @@ function renderPresseStream() {
         return;
     }
     c.classList.add('presse-grid');
-    sortPresseArticlesForGrid(articles).forEach(p => c.appendChild(createPresseTile(p)));
+    const sorted = sortPresseArticlesForGrid(articles);
+    if(typeof renderPresseFilters === 'function') renderPresseFilters(sorted);
+    const visible = typeof filterPresseArticles === 'function' ? filterPresseArticles(sorted) : sorted;
+    if(!visible.length) {
+        c.innerHTML = '<div class="presse-empty-filter">Aucun article dans cette catégorie.</div>';
+        return;
+    }
+    visible.forEach(p => c.appendChild(createPresseTile(p)));
+}
+
+function buildPresseMarketChip(post) {
+    const impact = post.marketImpact;
+    if(!impact || !Number.isFinite(Number(impact.pct)) || !Number(impact.pct)) return '';
+    const pct = Number(impact.pct);
+    const up = pct > 0;
+    return `<span class="presse-tile-market ${up ? 'is-up' : 'is-down'}" title="Effet de l'article sur le cours">${up ? '▲' : '▼'} ${escapeHtml(impact.companyName || '')} ${up ? '+' : ''}${pct.toFixed(2).replace('.', ',')}%</span>`;
 }
 
 // À la une d'abord (case en haut à gauche), puis du plus récent au plus ancien
@@ -5633,19 +5664,22 @@ function getPresseArticleCategory(post, titleText) {
         category = fromTitle;
     }
     if(post.urgencyLevel && PRESSE_URGENCY_CATEGORIES[post.urgencyLevel]) category = PRESSE_URGENCY_CATEGORIES[post.urgencyLevel];
-    if(!category && (post.isSponsored || post.linkedCompanyName)) category = { key: 'pub', label: 'Publicité' };
+    if(!category && post.isSponsored) category = { key: 'pub', label: 'Publicité' };
     if(!category && post.isLiveNews) category = { key: 'urgent', label: 'Direct' };
     if(isForbiddenDossierArticle(post)) category = { key: 'forbidden', label: 'Dossier interdit' };
     return { category: category || { key: 'article', label: 'Article' }, title: title || 'Sans titre' };
 }
 
-function createPresseTile(post) {
-    const { titleText } = parseArticleContent(post.content || '');
+function createPresseTile(post, options = {}) {
+    const titleText = post.content !== undefined ? parseArticleContent(post.content || '').titleText : (post.title || '');
     const { category, title } = getPresseArticleCategory(post, titleText);
-    const tile = document.createElement('button');
-    tile.type = 'button';
-    tile.id = `article-${post._id}`;
-    tile.className = `presse-tile presse-cat-${category.key}${post.isHeadline ? ' is-headline' : ''}`;
+    const isNew = typeof isPresseArticleUnread === 'function' && isPresseArticleUnread(post._id);
+    const tile = document.createElement('article');
+    tile.tabIndex = 0;
+    tile.setAttribute('role', 'button');
+    tile.setAttribute('aria-label', title);
+    if(!options.noId) tile.id = `article-${post._id}`;
+    tile.className = `presse-tile presse-cat-${category.key}${post.isHeadline ? ' is-headline' : ''}${isNew ? ' is-unread' : ''}`;
     const accent = post.articleTheme?.accent;
     if(accent && /^#[0-9a-f]{3,8}$/i.test(accent)) tile.style.setProperty('--tile-accent', accent);
     const journal = (post.journalName || '').trim();
@@ -5653,6 +5687,7 @@ function createPresseTile(post) {
         <div class="presse-tile-tags">
             ${post.isHeadline ? '<span class="presse-tile-une"><i aria-hidden="true" class="fa-solid fa-star"></i> À la une</span>' : ''}
             <span class="presse-tile-cat">${escapeHtml(category.label)}</span>
+            ${isNew ? '<span class="presse-tile-new">Nouveau</span>' : ''}
         </div>
         <h3 class="presse-tile-title">${escapeHtml(title)}</h3>
         <div class="presse-tile-meta">
@@ -5660,12 +5695,28 @@ function createPresseTile(post) {
                 ${post.authorAvatar ? `<img src="${escapeHtml(post.authorAvatar)}" alt="" class="presse-tile-avatar" loading="lazy">` : ''}
                 <span class="presse-tile-author-text">
                     <span class="presse-tile-name">${escapeHtml(post.authorName || 'Anonyme')}</span>
-                    ${journal ? `<span class="presse-tile-journal">${escapeHtml(journal)}</span>` : ''}
+                    ${journal ? `<button type="button" class="presse-tile-journal" data-journal="${escapeHtml(journal)}" title="Voir la page du journal">${escapeHtml(journal)}</button>` : ''}
                 </span>
             </span>
-            <time class="presse-tile-date">${escapeHtml(formatArticleDateTime(post))}</time>
+            <div class="presse-tile-foot">
+                <time class="presse-tile-date">${escapeHtml(formatArticleDateTime(post))}</time>
+                ${buildPresseMarketChip(post)}
+            </div>
         </div>`;
-    tile.addEventListener('click', () => openArticleFullscreen(post._id));
+    const open = () => typeof openArticleById === 'function' ? openArticleById(post._id) : openArticleFullscreen(post._id);
+    tile.addEventListener('click', event => {
+        const journalLink = event.target.closest('.presse-tile-journal');
+        if(journalLink) {
+            event.stopPropagation();
+            if(typeof openJournalPage === 'function') openJournalPage(journalLink.dataset.journal || '');
+            return;
+        }
+        open();
+    });
+    tile.addEventListener('keydown', event => {
+        if(event.target !== tile) return;
+        if(event.key === 'Enter' || event.key === ' ') { event.preventDefault(); open(); }
+    });
     return tile;
 }
 
@@ -6239,11 +6290,21 @@ function toggleFeedPubSelect() {
     if(wrap) wrap.classList.toggle('hidden', !cb?.checked);
     if(cb?.checked) ensurePubStockOptionsLoaded();
 }
+// Sélecteur d'entreprise de l'article : visible pour une pub, ou pour un article Économie / Urgent (Presse ↔ Bourse)
 function togglePressePubSelect() {
-    const cb = document.getElementById('presseIsPub');
+    const isPub = !!document.getElementById('presseIsPub')?.checked;
+    const urgency = document.getElementById('presseUrgency')?.value || '';
+    const isMarketNews = !isPub && (urgency === 'economie' || urgency === 'urgent');
     const wrap = document.getElementById('presse-pub-stock-wrap');
-    if(wrap) wrap.classList.toggle('hidden', !cb?.checked);
-    if(cb?.checked) ensurePubStockOptionsLoaded();
+    const direction = document.getElementById('presseMarketDirection');
+    const hint = document.getElementById('presse-stock-hint-text');
+    const show = isPub || isMarketNews;
+    if(wrap) wrap.classList.toggle('hidden', !show);
+    if(direction) direction.classList.toggle('hidden', !isMarketNews);
+    if(hint) hint.textContent = isPub
+        ? 'Boost bourse +0.10 à +0.50%'
+        : (urgency === 'urgent' ? 'Optionnel · effet sur le cours : 1 à 3% (une fois par 10 min et par entreprise)' : 'Optionnel · effet sur le cours : 0,5 à 1,5% (une fois par 10 min et par entreprise)');
+    if(show) ensurePubStockOptionsLoaded();
 }
 function populatePubStockSelects() {
     ['postPubStockId', 'pressePubStockId'].forEach(selId => {

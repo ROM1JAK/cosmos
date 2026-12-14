@@ -38,6 +38,8 @@ const PostSchema = new mongoose.Schema({
     isSponsored: { type: Boolean, default: false },
     linkedStockId: { type: String, default: '' },
     linkedCompanyName: { type: String, default: '' },
+    // Effet d'un article sur le cours d'une entreprise (Presse ↔ Bourse)
+    marketImpact: { stockId: String, companyName: String, pct: Number },
     journalName: { type: String, default: '' },
     journalLogo: { type: String, default: '' },
     urgencyLevel: { type: String, default: null },
@@ -58,5 +60,6 @@ PostSchema.index({ timestamp: -1 });
 PostSchema.index({ isArticle: 1, isHeadline: -1, timestamp: -1 });
 PostSchema.index({ isLiveNews: 1, timestamp: -1 });
 PostSchema.index({ authorCharId: 1, timestamp: -1 });
+PostSchema.index({ isArticle: 1, journalName: 1, timestamp: -1 });
 
 module.exports = mongoose.model('Post', PostSchema);
