@@ -36,6 +36,11 @@
                 <i class="fa-solid fa-network-wired"></i><span class="nav-label"> Réseau</span>
                 <span id="reseau-nav-badge" class="nav-unread-dot hidden"></span>
             </button>
+            <div class="nav-sublinks" aria-label="Raccourcis réseau">
+                <button type="button" class="nav-subbtn" onclick="openReseauTab('chat')"><i aria-hidden="true" class="fa-solid fa-comments"></i> Chat</button>
+                <button type="button" class="nav-subbtn" onclick="openReseauTab('flux')"><i aria-hidden="true" class="fa-solid fa-rss"></i> Flux social</button>
+                <button type="button" class="nav-subbtn" onclick="openReseauTab('mp')"><i aria-hidden="true" class="fa-solid fa-envelope"></i> MP perso</button>
+            </div>
             <button title="Presse" class="nav-btn" id="btn-view-presse" onclick="switchView('presse')" style="position:relative;"><i class="fa-solid fa-newspaper"></i><span class="nav-label"> Presse</span><span id="presse-badge" class="nav-unread-dot hidden"></span></button>
             <button title="Actualités" class="nav-btn" id="btn-view-actualites" onclick="switchView('actualites')">
                 <i class="fa-solid fa-calendar-days"></i><span class="nav-label"> Actualités</span>
@@ -447,30 +452,26 @@
         <!-- ===== [FIN ACCUEIL] ===== -->
 
                 <!-- ===== [RÉSEAU] : Chat | Flux Social | MP Perso ===== -->
-        <div id="view-reseau" class="view-section hidden reseau-view reseau-rail-collapsed" style="flex-direction:column;">
+        <div id="view-reseau" class="view-section hidden reseau-view" style="flex-direction:column;">
 
-            <button aria-label="Afficher les onglets réseau" class="reseau-rail-handle" id="reseau-rail-handle" onclick="toggleReseauRail(true)" type="button" aria-expanded="false" title="Afficher les onglets réseau">
-                <i aria-hidden="true" class="fa-solid fa-chevron-right"></i>
-            </button>
-
-            <!-- Barre d'onglets réseau -->
-            <div class="reseau-tabbar" id="reseau-tabbar">
-                <button class="reseau-tab reseau-tab-toggle" id="reseau-tab-toggle" onclick="toggleReseauRail(false)" type="button" aria-expanded="false" title="Masquer les onglets réseau">
-                    <span class="reseau-tab-label">Fermer</span>
-                </button>
+            <!-- Barre d'onglets réseau : toujours visible (en haut sur ordi, en bas sur téléphone) -->
+            <nav class="reseau-tabbar" id="reseau-tabbar" aria-label="Réseau">
                 <button class="reseau-tab active" id="reseau-tab-chat" onclick="switchReseauTab('chat')" type="button" title="Chat">
+                    <i aria-hidden="true" class="fa-solid fa-comments"></i>
                     <span class="reseau-tab-label">Chat</span>
                     <span id="reseau-chat-badge" class="reseau-tab-badge hidden"></span>
                 </button>
-                <button class="reseau-tab" id="reseau-tab-flux" onclick="switchReseauTab('flux')" type="button" title="Flux Social" style="position:relative;">
-                    <span class="reseau-tab-label">Flux Social</span>
+                <button class="reseau-tab" id="reseau-tab-flux" onclick="switchReseauTab('flux')" type="button" title="Flux Social">
+                    <i aria-hidden="true" class="fa-solid fa-rss"></i>
+                    <span class="reseau-tab-label">Flux social</span>
                     <span id="reseau-flux-badge" class="reseau-tab-badge hidden"></span>
                 </button>
-                <button class="reseau-tab" id="reseau-tab-mp" onclick="switchReseauTab('mp')" type="button" title="MP Perso" style="position:relative;">
-                    <span class="reseau-tab-label">MP Perso</span>
+                <button class="reseau-tab" id="reseau-tab-mp" onclick="switchReseauTab('mp')" type="button" title="MP Perso">
+                    <i aria-hidden="true" class="fa-solid fa-envelope"></i>
+                    <span class="reseau-tab-label">MP perso</span>
                     <span id="char-mp-badge" class="reseau-tab-badge hidden"></span>
                 </button>
-            </div>
+            </nav>
 
             <!-- Panel Chat -->
             <div id="reseau-panel-chat" class="reseau-panel">

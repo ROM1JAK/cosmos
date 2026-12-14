@@ -1009,6 +1009,13 @@ function syncReseauRailUI() {
     }
 }
 
+// Raccourci du menu ☰ : ouvre directement Chat / Flux social / MP perso
+function openReseauTab(tab) {
+    switchView('reseau');
+    switchReseauTab(tab);
+    closeTopNavMenu();
+}
+
 function toggleReseauRail(forceExpanded) {
     isReseauRailExpanded = typeof forceExpanded === 'boolean' ? forceExpanded : !isReseauRailExpanded;
     localStorage.setItem(RESEAU_RAIL_STORAGE_KEY, isReseauRailExpanded ? 'expanded' : 'collapsed');
@@ -5561,11 +5568,13 @@ function openArticleFullscreen(postId) {
     content.innerHTML = '';
     content.appendChild(createArticleElement(post, { interactive: false, id: `article-fullscreen-${post._id}` }));
     document.getElementById('article-fullscreen-modal')?.classList.remove('hidden');
+    document.body.classList.add('article-reader-open');
 }
 
 function closeArticleFullscreen() {
     currentArticleFullscreenId = null;
     document.getElementById('article-fullscreen-modal')?.classList.add('hidden');
+    document.body.classList.remove('article-reader-open');
 }
 
 function toggleHeadline(postId, value) {
@@ -5586,7 +5595,78 @@ function renderPresseStream() {
             : '<div style="text-align:center; padding:40px; color:#555;"><i class="fa-solid fa-newspaper" style="font-size:2.5rem; margin-bottom:12px; display:block;"></i>Aucun article publié.</div>';
         return;
     }
-    articles.forEach(p => c.appendChild(createArticleElement(p)));
+    c.classList.add('presse-grid');
+    sortPresseArticlesForGrid(articles).forEach(p => c.appendChild(createPresseTile(p)));
+}
+
+// À la une d'abord (case en haut à gauche), puis du plus récent au plus ancien
+function sortPresseArticlesForGrid(articles) {
+    const time = post => {
+        const d = new Date(post.timestamp || post.date || 0);
+        return isNaN(d.getTime()) ? 0 : d.getTime();
+    };
+    return [...articles].sort((a, b) => (Number(!!b.isHeadline) - Number(!!a.isHeadline)) || (time(b) - time(a)));
+}
+
+const PRESSE_TITLE_CATEGORIES = [
+    { prefix: 'flash info', key: 'flash', label: 'Flash info' },
+    { prefix: 'chronique', key: 'chronique', label: 'Chronique' },
+    { prefix: 'interview', key: 'interview', label: 'Interview' },
+    { prefix: 'dossier enquête', key: 'enquete', label: 'Enquête' }
+];
+const PRESSE_URGENCY_CATEGORIES = {
+    urgent: { key: 'urgent', label: 'Urgent' },
+    enquete: { key: 'enquete', label: 'Enquête' },
+    officiel: { key: 'officiel', label: 'Communiqué' },
+    economie: { key: 'economie', label: 'Économie' }
+};
+
+// Catégorie affichée sur la case + titre sans le préfixe de preset (« Flash info — … »)
+function getPresseArticleCategory(post, titleText) {
+    let title = String(titleText || '').trim();
+    let category = null;
+    const lower = title.toLowerCase();
+    const fromTitle = PRESSE_TITLE_CATEGORIES.find(c => lower.startsWith(c.prefix));
+    if(fromTitle) {
+        const rest = title.slice(fromTitle.prefix.length).replace(/^\s*[—–:-]\s*/, '').trim();
+        if(rest) title = rest;
+        category = fromTitle;
+    }
+    if(post.urgencyLevel && PRESSE_URGENCY_CATEGORIES[post.urgencyLevel]) category = PRESSE_URGENCY_CATEGORIES[post.urgencyLevel];
+    if(!category && (post.isSponsored || post.linkedCompanyName)) category = { key: 'pub', label: 'Publicité' };
+    if(!category && post.isLiveNews) category = { key: 'urgent', label: 'Direct' };
+    if(isForbiddenDossierArticle(post)) category = { key: 'forbidden', label: 'Dossier interdit' };
+    return { category: category || { key: 'article', label: 'Article' }, title: title || 'Sans titre' };
+}
+
+function createPresseTile(post) {
+    const { titleText } = parseArticleContent(post.content || '');
+    const { category, title } = getPresseArticleCategory(post, titleText);
+    const tile = document.createElement('button');
+    tile.type = 'button';
+    tile.id = `article-${post._id}`;
+    tile.className = `presse-tile presse-cat-${category.key}${post.isHeadline ? ' is-headline' : ''}`;
+    const accent = post.articleTheme?.accent;
+    if(accent && /^#[0-9a-f]{3,8}$/i.test(accent)) tile.style.setProperty('--tile-accent', accent);
+    const journal = (post.journalName || '').trim();
+    tile.innerHTML = `
+        <div class="presse-tile-tags">
+            ${post.isHeadline ? '<span class="presse-tile-une"><i aria-hidden="true" class="fa-solid fa-star"></i> À la une</span>' : ''}
+            <span class="presse-tile-cat">${escapeHtml(category.label)}</span>
+        </div>
+        <h3 class="presse-tile-title">${escapeHtml(title)}</h3>
+        <div class="presse-tile-meta">
+            <span class="presse-tile-author">
+                ${post.authorAvatar ? `<img src="${escapeHtml(post.authorAvatar)}" alt="" class="presse-tile-avatar" loading="lazy">` : ''}
+                <span class="presse-tile-author-text">
+                    <span class="presse-tile-name">${escapeHtml(post.authorName || 'Anonyme')}</span>
+                    ${journal ? `<span class="presse-tile-journal">${escapeHtml(journal)}</span>` : ''}
+                </span>
+            </span>
+            <time class="presse-tile-date">${escapeHtml(formatArticleDateTime(post))}</time>
+        </div>`;
+    tile.addEventListener('click', () => openArticleFullscreen(post._id));
+    return tile;
 }
 
 socket.on('presse_data', (articles) => {
