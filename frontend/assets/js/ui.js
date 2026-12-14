@@ -133,6 +133,9 @@ function loadCosmosMapModule() {
   script.onload = function () {
     window.__cosmosLegacyLoaded = true;
     window.__cosmosLegacyLoading = false;
+    var featuresScript = document.createElement('script');
+    featuresScript.src = 'assets/js/features.js';
+    document.body.appendChild(featuresScript);
     loadCosmosMapModule();
   };
   script.onerror = function () {

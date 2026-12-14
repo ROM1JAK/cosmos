@@ -10,6 +10,13 @@
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css" integrity="sha512-iecdLmaskl7CVkqkXNQ/ZH/XLlvWZOJyj7Yy7tcenmpD1ypASozpmT/E0iPtmFIB46ZmdtAc9eNBvH0H/ZpiBw==" crossorigin="anonymous" referrerpolicy="no-referrer">
     <link rel="stylesheet" href="assets/css/style.css">
     <link rel="icon" type="image/png" href="assets/img/icone.png">
+    <link rel="manifest" href="manifest.webmanifest">
+    <meta name="theme-color" content="#0e0f13">
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <meta name="apple-mobile-web-app-title" content="Cosmos">
+    <link rel="apple-touch-icon" href="assets/img/pwa/apple-touch-icon.png">
 </head>
 <body data-theme="default" class="auth-locked">
 
@@ -60,6 +67,7 @@
                 <i aria-hidden="true" class="fa-solid fa-bell"></i>
                 <span id="notif-badge" class="hidden"></span>
             </button>
+            <button title="Installer l'appli" class="nav-btn hidden" id="btn-install-app" onclick="installCosmosApp()" type="button"><i class="fa-solid fa-download"></i><span class="nav-label"> Installer l'appli</span></button>
         </div>
         <div id="cosmos-tension-widget" class="cosmos-tension-widget hidden" aria-live="polite">
             <button type="button" id="cosmos-tension-fab" class="cosmos-tension-fab" onclick="toggleCosmosTensionPanel()" aria-expanded="false" aria-controls="cosmos-tension-panel" title="Tension du Cosmos">
@@ -82,10 +90,26 @@
                 </div>
                 <p id="cosmos-tension-summary" class="cosmos-tension-summary"></p>
                 <div id="cosmos-tension-factors" class="cosmos-tension-factors"></div>
+                <div class="cosmos-tension-history">
+                    <div class="cosmos-tension-history-head">
+                        <strong>30 derniers jours</strong>
+                        <span id="cosmos-tension-history-range" class="cosmos-tension-history-range"></span>
+                    </div>
+                    <div id="cosmos-tension-chart" class="cosmos-tension-chart"><div class="cosmos-tension-history-empty">Chargement…</div></div>
+                    <div id="cosmos-tension-moves" class="cosmos-tension-moves"></div>
+                </div>
                 <div id="cosmos-tension-updated" class="cosmos-tension-updated"></div>
             </div>
         </div>
     </nav>
+    <div id="cosmos-tension-alert" class="cosmos-tension-alert hidden" role="alert">
+        <i aria-hidden="true" class="fa-solid fa-triangle-exclamation"></i>
+        <button type="button" class="cosmos-tension-alert-text" onclick="event.stopPropagation(); toggleCosmosTensionPanel(true)">
+            <strong id="cosmos-tension-alert-title">Tension critique</strong>
+            <span id="cosmos-tension-alert-detail"></span>
+        </button>
+        <button type="button" class="cosmos-tension-alert-close" onclick="dismissTensionAlert()" aria-label="Masquer l'alerte"><i aria-hidden="true" class="fa-solid fa-xmark"></i></button>
+    </div>
 
     <div id="mobile-overlay" onclick="toggleSidebar(false)"></div>
 
@@ -443,6 +467,7 @@
                 <div id="accueil-timeline-wrap" class="accueil-timeline-wrap">
                     <button id="accueil-timeline-toggle" class="accueil-timeline-title accueil-timeline-toggle" onclick="toggleAccueilTimeline()" aria-expanded="true" type="button">
                         <span class="accueil-timeline-title-main"><i class="fa-solid fa-wave-square"></i> Fil du monde</span>
+                        <span class="accueil-timeline-frise-link" role="link" tabindex="0" onclick="event.stopPropagation(); openWorldFrise()" onkeydown="if(event.key==='Enter'){event.stopPropagation(); event.preventDefault(); openWorldFrise();}"><i class="fa-solid fa-timeline"></i> Voir la frise</span>
                         <span class="accueil-timeline-chevron"><i class="fa-solid fa-chevron-up"></i></span>
                     </button>
                     <div id="accueil-world-timeline" class="accueil-world-timeline"></div>
@@ -640,6 +665,9 @@
                                     <div class="char-mp-sidebar-header">
                                         <i class="fa-solid fa-comments"></i>
                                         <span>Messages Persos</span>
+                                        <button type="button" id="char-mp-notif-toggle" class="char-mp-notif-toggle" onclick="toggleMpNotifications()" title="Notifications de MP" aria-pressed="false">
+                                            <i aria-hidden="true" class="fa-regular fa-bell-slash"></i><span class="char-mp-notif-label">Notifs</span>
+                                        </button>
                                     </div>
 
                                     <div class="char-mp-sidebar-actions">
@@ -756,6 +784,7 @@
                         <datalist id="presse-journal-list"></datalist>
                     </div>
                     <button class="btn-secondary" style="padding:7px 11px;" onclick="clearPresseJournalSearch()"><i class="fa-solid fa-eraser"></i> Reset</button>
+                    <button class="btn-secondary hidden" id="presse-journal-page-btn" style="padding:7px 11px;" onclick="openJournalPage(presseJournalFilter)"><i class="fa-solid fa-newspaper"></i> Page du journal</button>
                     <button class="btn-secondary hidden" id="presse-live-compose-toggle" style="padding:7px 11px;" onclick="toggleLiveNewsComposer()"><i class="fa-solid fa-tower-broadcast"></i> Mettre en direct</button>
                     <button class="btn-primary hidden" id="presse-compose-toggle" style="padding:7px 11px;" onclick="togglePresseComposer()"><i class="fa-solid fa-feather-pointed"></i> Créer un article</button>
                 </div>
@@ -777,6 +806,7 @@
                     <i class="fa-solid fa-id-card" style="font-size:2rem; color:var(--text-dim); margin-bottom:12px;"></i>
                     <p>Seuls les personnages avec le rôle <strong>Journaliste</strong> peuvent publier dans la Presse.</p>
                 </div>
+                <div id="presse-filters" class="presse-filters" role="toolbar" aria-label="Filtrer les articles"></div>
                 <div id="presse-stream"></div>
             </div>
         </div>
@@ -874,7 +904,12 @@
                             </div>
                             <div id="presse-pub-stock-wrap" class="hidden" style="margin-top:8px;">
                                 <select id="pressePubStockId" class="char-input" style="width:100%;margin-bottom:3px;"><option value="">— Entreprise concernée —</option></select>
-                                <div style="font-size:0.65rem;color:var(--accent-soft);"><i class="fa-solid fa-chart-line"></i> Boost bourse +0.10 – +0.50%</div>
+                                <select id="presseMarketDirection" class="char-input hidden" style="width:100%;margin-bottom:3px;">
+                                    <option value="">— Effet sur le cours —</option>
+                                    <option value="up">📈 Bonne nouvelle pour l'entreprise</option>
+                                    <option value="down">📉 Mauvaise nouvelle pour l'entreprise</option>
+                                </select>
+                                <div id="presse-stock-hint" style="font-size:0.65rem;color:var(--accent-soft);"><i class="fa-solid fa-chart-line"></i> <span id="presse-stock-hint-text">Boost bourse +0.10 à +0.50%</span></div>
                             </div>
                             <input type="hidden" id="presseMediaUrl">
                             <input type="hidden" id="presseJournalLogo">
@@ -900,6 +935,7 @@
         <div id="view-actualites" class="view-section hidden">
             <div class="feed-view-header">
                 <h3 style="margin:0; font-size:1.1rem;">📅 Actualités</h3>
+                <button type="button" class="btn-secondary" style="padding:7px 11px;" onclick="openWorldFrise()"><i class="fa-solid fa-timeline"></i> Frise du monde</button>
             </div>
             <div class="actu-container">
                 <div id="actu-admin-form" class="actu-form-box hidden">
@@ -1725,6 +1761,45 @@
             </div>
         </div>
     </div>
+    <!-- [PRESSE] Page d'un journal -->
+    <div id="journal-page-modal" class="modal-overlay hidden cosmos-page-modal" onclick="if(event.target===this)closeJournalPage()">
+        <div class="cosmos-page-shell" onclick="event.stopPropagation()">
+            <div class="cosmos-page-header">
+                <div class="journal-page-identity">
+                    <img id="journal-page-logo" class="journal-page-logo hidden" alt="">
+                    <div>
+                        <div class="article-fullscreen-kicker">Journal</div>
+                        <h3 id="journal-page-name">Journal</h3>
+                        <div id="journal-page-meta" class="journal-page-meta"></div>
+                    </div>
+                </div>
+                <button aria-label="Fermer" type="button" class="post-detail-close" onclick="closeJournalPage()"><i aria-hidden="true" class="fa-solid fa-xmark"></i></button>
+            </div>
+            <div class="cosmos-page-content">
+                <div id="journal-page-journalists" class="journal-page-journalists"></div>
+                <div id="journal-page-articles" class="presse-grid journal-page-grid"></div>
+            </div>
+        </div>
+    </div>
+
+    <!-- [MONDE] Frise du monde -->
+    <div id="world-frise-modal" class="modal-overlay hidden cosmos-page-modal" onclick="if(event.target===this)closeWorldFrise()">
+        <div class="cosmos-page-shell" onclick="event.stopPropagation()">
+            <div class="cosmos-page-header">
+                <div>
+                    <div class="article-fullscreen-kicker">Chronologie</div>
+                    <h3>Frise du monde</h3>
+                </div>
+                <button aria-label="Fermer" type="button" class="post-detail-close" onclick="closeWorldFrise()"><i aria-hidden="true" class="fa-solid fa-xmark"></i></button>
+            </div>
+            <div class="cosmos-page-content">
+                <div id="world-frise-filters" class="presse-filters" role="toolbar" aria-label="Filtrer la frise"></div>
+                <div id="world-frise-list" class="world-frise-list"></div>
+                <button type="button" id="world-frise-more" class="btn-secondary world-frise-more hidden" onclick="loadMoreWorldFrise()">Charger plus ancien</button>
+            </div>
+        </div>
+    </div>
+
     <div id="article-fullscreen-modal" class="modal-overlay hidden article-fullscreen-modal" onclick="if(event.target===this)closeArticleFullscreen()">
         <div class="article-fullscreen-shell" onclick="event.stopPropagation()">
             <div class="article-fullscreen-header">
@@ -1732,7 +1807,11 @@
                     <div class="article-fullscreen-kicker">Lecture intégrale</div>
                     <h3 id="articleFullscreenLabel">Article</h3>
                 </div>
-                <button aria-label="Fermer l’article" type="button" class="post-detail-close" onclick="closeArticleFullscreen()"><i aria-hidden="true" class="fa-solid fa-xmark"></i></button>
+                <div class="article-fullscreen-actions">
+                    <button type="button" id="article-journal-link" class="btn-secondary hidden" onclick="openJournalPageFromReader()"><i aria-hidden="true" class="fa-solid fa-newspaper"></i><span class="article-action-label"> Le journal</span></button>
+                    <button type="button" class="btn-secondary" onclick="shareCurrentArticle()" title="Copier le lien de l'article"><i aria-hidden="true" class="fa-solid fa-link"></i><span id="article-share-label" class="article-action-label"> Partager</span></button>
+                    <button aria-label="Fermer l’article" type="button" class="post-detail-close" onclick="closeArticleFullscreen()"><i aria-hidden="true" class="fa-solid fa-xmark"></i></button>
+                </div>
             </div>
             <div id="article-fullscreen-content" class="article-fullscreen-content"></div>
         </div>

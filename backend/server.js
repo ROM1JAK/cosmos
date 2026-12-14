@@ -105,6 +105,7 @@ const MapOverlay = require('./models/MapOverlay');
 
 // ========== [BOURSE] ==========
 const Stock = require('./models/Stock');
+const TensionSnapshot = require('./models/TensionSnapshot');
 
 // ========== [WIKI] ==========
 const WikiPage = require('./models/WikiPage');
@@ -1036,19 +1037,92 @@ function createCoalescedBroadcaster(name, task, delayMs = 400) {
 }
 
 const broadcastCosmosTension = createCoalescedBroadcaster('cosmos_tension', async () => {
-	io.emit('cosmos_tension_data', await buildCosmosTension());
+	const tension = await buildCosmosTension();
+	io.emit('cosmos_tension_data', tension);
+	await recordTensionSnapshot(tension);
 });
 
-async function buildWorldTimeline(limit = 28) {
+// ---------- Historique de la tension (léger : ~1 point/heure, purgé après 35 jours) ----------
+const TENSION_SNAPSHOT_MIN_INTERVAL_MS = 60 * 60 * 1000;
+const TENSION_SNAPSHOT_MIN_DELTA = 2;
+const TENSION_FACTOR_LABELS = { diplomacy: 'Diplomatie', media: 'Pression médiatique', alerts: 'Alertes', events: 'Événements sensibles', stability: 'Alliances' };
+let lastTensionSnapshot = null; // { value, breakdown, at } — un seul objet en mémoire
+
+function describeTensionMove(previousBreakdown, nextBreakdown) {
+	if (!previousBreakdown || !nextBreakdown) return '';
+	let best = null;
+	Object.keys(TENSION_FACTOR_LABELS).forEach(key => {
+		const diff = (Number(nextBreakdown[key]) || 0) - (Number(previousBreakdown[key]) || 0);
+		if (diff && (!best || Math.abs(diff) > Math.abs(best.diff))) best = { key, diff };
+	});
+	if (!best) return '';
+	return `${TENSION_FACTOR_LABELS[best.key]} ${best.diff > 0 ? '+' : ''}${Math.round(best.diff)}`;
+}
+
+async function recordTensionSnapshot(tension) {
+	if (!tension || typeof tension.value !== 'number') return;
+	try {
+		if (!lastTensionSnapshot) {
+			const last = await TensionSnapshot.findOne().sort({ createdAt: -1 }).select('value createdAt').lean();
+			lastTensionSnapshot = last ? { value: last.value, breakdown: null, at: new Date(last.createdAt).getTime() } : { value: null, breakdown: null, at: 0 };
+		}
+		const now = Date.now();
+		const delta = lastTensionSnapshot.value === null ? 0 : tension.value - lastTensionSnapshot.value;
+		const isMove = Math.abs(delta) >= TENSION_SNAPSHOT_MIN_DELTA;
+		const isDue = now - lastTensionSnapshot.at >= TENSION_SNAPSHOT_MIN_INTERVAL_MS;
+		if (!isMove && !isDue) {
+			lastTensionSnapshot.breakdown = tension.breakdown || lastTensionSnapshot.breakdown;
+			return;
+		}
+		const reason = isMove ? describeTensionMove(lastTensionSnapshot.breakdown, tension.breakdown) : '';
+		await TensionSnapshot.create({ value: tension.value, delta: isMove ? delta : 0, reason });
+		lastTensionSnapshot = { value: tension.value, breakdown: tension.breakdown || null, at: now };
+	} catch (error) {
+		console.error('Erreur historique tension:', error && error.message);
+	}
+}
+
+// Renvoie au plus ~120 points (moyenne par tranche) + les dernières variations notables
+async function getTensionHistory(days = 30) {
+	const since = new Date(Date.now() - days * 24 * 60 * 60 * 1000);
+	const rows = await TensionSnapshot.find({ createdAt: { $gte: since } })
+		.select('value delta reason createdAt').sort({ createdAt: 1 }).limit(2000).lean();
+	const MAX_POINTS = 120;
+	const bucketSize = Math.max(1, Math.ceil(rows.length / MAX_POINTS));
+	const points = [];
+	for (let i = 0; i < rows.length; i += bucketSize) {
+		const slice = rows.slice(i, i + bucketSize);
+		const avg = slice.reduce((sum, row) => sum + row.value, 0) / slice.length;
+		points.push({ t: slice[slice.length - 1].createdAt, v: Math.round(avg) });
+	}
+	const moves = rows.filter(row => Math.abs(row.delta || 0) >= TENSION_SNAPSHOT_MIN_DELTA)
+		.slice(-8).reverse()
+		.map(row => ({ t: row.createdAt, v: row.value, delta: row.delta, reason: row.reason || '' }));
+	return { days, points, moves };
+}
+
+// Un point par heure même sans activité (timer non bloquant pour l'arrêt du process)
+const tensionSnapshotTimer = setInterval(() => {
+	if (mongoose.connection.readyState !== 1) return;
+	buildCosmosTension().then(recordTensionSnapshot).catch(error => console.error('Erreur tension horaire:', error && error.message));
+}, TENSION_SNAPSHOT_MIN_INTERVAL_MS);
+if (tensionSnapshotTimer.unref) tensionSnapshotTimer.unref();
+
+// options.before : pagination de la Frise du monde (éléments strictement plus anciens que cette date)
+async function buildWorldTimeline(limit = 28, options = {}) {
+	const before = options.before ? new Date(options.before) : null;
+	const paged = !!(before && !isNaN(before.getTime()));
+	const tsFilter = paged ? { timestamp: { $lt: before } } : {};
+	const perSource = paged ? limit : null;
 	const [posts, articles, events, logs] = await Promise.all([
-		Post.find({ isArticle: { $ne: true }, isLiveNews: { $ne: true } })
+		Post.find({ isArticle: { $ne: true }, isLiveNews: { $ne: true }, ...tsFilter })
 			.select('_id timestamp isBreakingNews isAnonymous authorName content')
-			.sort({ timestamp: -1 }).limit(12).lean(),
-		Post.find({ isArticle: true })
-			.select('_id timestamp urgencyLevel isSponsored content journalName')
-			.sort({ isHeadline: -1, timestamp: -1 }).limit(10).lean(),
-		Event.find().sort({ timestamp: -1, _id: -1 }).limit(10).lean(),
-		AdminLog.find({ includeInTimeline: true, timelineType: { $ne: 'market' } }).sort({ createdAt: -1 }).limit(12).lean()
+			.sort({ timestamp: -1 }).limit(perSource || 12).lean(),
+		Post.find({ isArticle: true, ...tsFilter })
+			.select('_id timestamp urgencyLevel isSponsored content journalName isHeadline')
+			.sort(paged ? { timestamp: -1 } : { isHeadline: -1, timestamp: -1 }).limit(perSource || 10).lean(),
+		Event.find(tsFilter).sort({ timestamp: -1, _id: -1 }).limit(perSource || 10).lean(),
+		AdminLog.find({ includeInTimeline: true, timelineType: { $ne: 'market' }, ...(paged ? { createdAt: { $lt: before } } : {}) }).sort({ createdAt: -1 }).limit(perSource || 12).lean()
 	]);
 
 	const items = [
@@ -1070,6 +1144,7 @@ async function buildWorldTimeline(limit = 28) {
 			tone: article.urgencyLevel === 'urgent' ? 'alert' : article.isSponsored ? 'market' : 'article',
 			timestamp: article.timestamp || getObjectDate(String(article._id)),
 			title: extractArticleTitle(article.content || '') || 'Nouvel article de presse',
+			isHeadline: !!article.isHeadline,
 			summary: article.journalName
 				? `${article.journalName} · ${extractTextPreview(article.content || '', 140)}`
 				: extractTextPreview(article.content || '', 140),
@@ -1172,6 +1247,7 @@ initSocketHandlers({
 	broadcastAdminLogs,
 	getRecentAdminLogs,
 	buildCosmosTension,
+	getTensionHistory,
 	applyStockValueChange,
 	syncCharacterStocksWithCompanies,
 	syncCharacterCompanyFromStock,

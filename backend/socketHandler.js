@@ -47,6 +47,7 @@ module.exports = function initSocketHandlers(deps) {
     broadcastAdminLogs,
     getRecentAdminLogs,
     buildCosmosTension,
+    getTensionHistory,
     applyStockValueChange,
         syncCharacterStocksWithCompanies,
         syncCharacterCompanyFromStock,
@@ -95,7 +96,11 @@ module.exports = function initSocketHandlers(deps) {
         create_post: { capacity: 6, perSecond: 0.2 },
         post_comment: { capacity: 8, perSecond: 0.5 },
         like_post: { capacity: 20, perSecond: 3 },
-        ombra_message: { capacity: 10, perSecond: 1 }
+        ombra_message: { capacity: 10, perSecond: 1 },
+        request_article: { capacity: 10, perSecond: 1 },
+        request_journal_page: { capacity: 5, perSecond: 0.5 },
+        request_world_timeline_page: { capacity: 6, perSecond: 0.5 },
+        request_tension_history: { capacity: 4, perSecond: 0.2 }
     };
     function consumeRateToken(buckets, eventName, limit) {
         const now = Date.now();
@@ -374,6 +379,10 @@ module.exports = function initSocketHandlers(deps) {
         }
 
     const LIVE_NEWS_LIMIT = 5;
+
+    // Presse ↔ Bourse : au plus un effet d'article par entreprise toutes les 10 minutes
+    const PRESS_MARKET_COOLDOWN_MS = 10 * 60 * 1000;
+    const pressMarketImpactAt = new Map();
 
     function isJournalistCharacter(char) {
         const role = String(char?.role || '').toLowerCase();
@@ -704,6 +713,18 @@ module.exports = function initSocketHandlers(deps) {
 
   socket.on('request_world_timeline', async () => {
       socket.emit('world_timeline_data', await buildWorldTimeline());
+  });
+
+  // Frise du monde : pages de 40 éléments, du plus récent au plus ancien
+  socket.on('request_world_timeline_page', async (payload) => {
+      const before = asString(payload?.before);
+      const pageSize = 40;
+      const items = await buildWorldTimeline(pageSize, { before: before || new Date(Date.now() + 60000).toISOString() });
+      socket.emit('world_timeline_page', { before: before || null, items, hasMore: items.length >= pageSize });
+  });
+
+  socket.on('request_tension_history', async () => {
+      socket.emit('tension_history', await getTensionHistory(30));
   });
 
   socket.on('request_live_news', async () => {
@@ -1537,7 +1558,37 @@ module.exports = function initSocketHandlers(deps) {
       if(!postData.isArticle && !String(postData.likeCountDisplay || '').trim()) {
           postData.likeCountDisplay = buildAutoLikeCountDisplay(authorChar, postData);
       }
+      // Presse ↔ Bourse : un article Économie / Urgent lié à une entreprise fait réagir son cours
+      let marketImpactStock = null;
+      let marketImpactOldValue = 0;
+      if(postData.isArticle && !postData.isSponsored && asId(postData.linkedStockId)
+          && ['economie', 'urgent'].includes(postData.urgencyLevel)
+          && authorChar && isJournalistCharacter(authorChar)) {
+          const direction = rawPostData.marketDirection === 'down' ? -1 : rawPostData.marketDirection === 'up' ? 1 : 0;
+          const lastImpactAt = pressMarketImpactAt.get(String(postData.linkedStockId)) || 0;
+          if(direction && Date.now() - lastImpactAt >= PRESS_MARKET_COOLDOWN_MS) {
+              const stock = await Stock.findById(postData.linkedStockId);
+              if(stock && stock.currentValue > 0) {
+                  const [min, max] = postData.urgencyLevel === 'urgent' ? [1, 3] : [0.5, 1.5];
+                  const pct = Math.round((min + Math.random() * (max - min)) * 100) / 100 * direction;
+                  marketImpactOldValue = stock.currentValue;
+                  stock.currentValue = Math.max(0, Math.round(stock.currentValue * (1 + pct / 100) * 100) / 100);
+                  stock.trend = direction > 0 ? 'croissance' : 'baisse';
+                  stock.updatedAt = new Date();
+                  marketImpactStock = stock;
+                  postData.linkedCompanyName = stock.companyName || postData.linkedCompanyName || '';
+                  postData.marketImpact = { stockId: String(stock._id), companyName: stock.companyName || '', pct };
+                  pressMarketImpactAt.set(String(stock._id), Date.now());
+                  if(pressMarketImpactAt.size > 500) pressMarketImpactAt.clear();
+              }
+          }
+      }
       const savedPost = await new Post(postData).save();
+      if(marketImpactStock) {
+          await marketImpactStock.save();
+          await applyStockValueChange(marketImpactStock, marketImpactOldValue, marketImpactStock.currentValue);
+          io.emit('stocks_updated', await getEnrichedStocks());
+      }
       if(postData.isLiveNews) await trimLiveNewsOverflow();
       let displayPost = buildDisplayPost(savedPost, authorChar);
       if(displayPost.isLiveNews && !displayPost.isArticle) {
@@ -1760,8 +1811,45 @@ module.exports = function initSocketHandlers(deps) {
 
   // PRESSE
   socket.on('request_presse', async () => {
-      const articles = await Post.find({ isArticle: true }).sort({ isHeadline: -1, timestamp: -1 }).limit(50);
+      const articles = await Post.find({ isArticle: true }).sort({ isHeadline: -1, timestamp: -1 }).limit(50).lean();
       socket.emit('presse_data', articles);
+  });
+
+  // Lien partagé vers un article (#article=ID) : un seul document
+  socket.on('request_article', async (payload) => {
+      const articleId = asId(typeof payload === 'string' ? payload : payload?.id);
+      const article = articleId ? await Post.findOne({ _id: articleId, isArticle: true }).lean() : null;
+      if(!article) return socket.emit('article_not_found', { id: articleId || '' });
+      socket.emit('article_data', article);
+  });
+
+  // Page d'un journal : métadonnées légères (pas le contenu des articles)
+  socket.on('request_journal_page', async (payload) => {
+      const name = asString(payload?.name).trim().slice(0, 120);
+      if(!name) return;
+      const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const filter = { isArticle: true, journalName: new RegExp(`^${escaped}$`, 'i') };
+      const [rows, total] = await Promise.all([
+          Post.find(filter)
+              .select('_id content authorName authorAvatar authorCharId journalName journalLogo urgencyLevel isSponsored linkedCompanyName isHeadline isLiveNews timestamp date articleTheme.accent marketImpact')
+              .sort({ timestamp: -1 }).limit(60).lean(),
+          Post.countDocuments(filter)
+      ]);
+      const journalists = new Map();
+      const articles = rows.map(row => {
+          const key = row.authorCharId || row.authorName || '';
+          if(key && !journalists.has(key)) journalists.set(key, { name: row.authorName || '', avatar: row.authorAvatar || '', count: 0 });
+          if(key) journalists.get(key).count += 1;
+          const { content, ...meta } = row;
+          return { ...meta, title: extractArticleTitle(content || '') || '' };
+      });
+      socket.emit('journal_page', {
+          name: rows[0]?.journalName || name,
+          logo: (rows.find(row => row.journalLogo) || {}).journalLogo || '',
+          total,
+          journalists: [...journalists.values()].sort((a, b) => b.count - a.count).slice(0, 24),
+          articles
+      });
   });
 
   socket.on('set_headline', async (payload) => {
@@ -1772,7 +1860,7 @@ module.exports = function initSocketHandlers(deps) {
       if(value && !postId) return;
       await Post.updateMany({ isHeadline: true }, { isHeadline: false });
       if(value) await Post.findByIdAndUpdate(postId, { isHeadline: true });
-      const articles = await Post.find({ isArticle: true }).sort({ isHeadline: -1, timestamp: -1 }).limit(50);
+      const articles = await Post.find({ isArticle: true }).sort({ isHeadline: -1, timestamp: -1 }).limit(50).lean();
       io.emit('presse_data', articles);
       const headline = value ? await Post.findById(postId) : null;
       await logAdminAction({
