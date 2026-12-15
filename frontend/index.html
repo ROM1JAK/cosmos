@@ -10,7 +10,19 @@
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css" integrity="sha512-iecdLmaskl7CVkqkXNQ/ZH/XLlvWZOJyj7Yy7tcenmpD1ypASozpmT/E0iPtmFIB46ZmdtAc9eNBvH0H/ZpiBw==" crossorigin="anonymous" referrerpolicy="no-referrer">
     <link rel="stylesheet" href="assets/css/style.css">
     <link rel="icon" type="image/png" href="assets/img/icone.png">
-    <link rel="manifest" href="manifest.webmanifest">
+    <link rel="manifest" href="manifest.json">
+    <script>
+        // Capté le plus tôt possible : Chrome envoie ce signal avant que le reste du site soit chargé
+        window.__cosmosInstallPrompt = null;
+        window.addEventListener('beforeinstallprompt', function (event) {
+            event.preventDefault();
+            window.__cosmosInstallPrompt = event;
+            window.dispatchEvent(new Event('cosmos-installable'));
+        });
+        if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {
+            window.addEventListener('load', function () { navigator.serviceWorker.register('sw.js').catch(function () {}); });
+        }
+    </script>
     <meta name="theme-color" content="#0e0f13">
     <meta name="mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-capable" content="yes">
@@ -102,6 +114,15 @@
             </div>
         </div>
     </nav>
+    <div id="install-app-banner" class="install-app-banner hidden">
+        <img src="assets/img/pwa/icon-192.png" alt="" class="install-app-banner-icon">
+        <div class="install-app-banner-text">
+            <strong>Installe Cosmos</strong>
+            <span>Ouvre-le comme une appli, en plein écran.</span>
+        </div>
+        <button type="button" class="install-app-banner-btn" onclick="installCosmosApp()">Installer</button>
+        <button type="button" class="install-app-banner-close" onclick="dismissInstallBanner()" aria-label="Masquer"><i aria-hidden="true" class="fa-solid fa-xmark"></i></button>
+    </div>
     <div id="cosmos-tension-alert" class="cosmos-tension-alert hidden" role="alert">
         <i aria-hidden="true" class="fa-solid fa-triangle-exclamation"></i>
         <button type="button" class="cosmos-tension-alert-text" onclick="event.stopPropagation(); toggleCosmosTensionPanel(true)">
@@ -1761,6 +1782,19 @@
             </div>
         </div>
     </div>
+    <!-- Aide à l'installation (iPhone / quand le navigateur ne propose pas l'installation directe) -->
+    <div id="install-help-modal" class="modal-overlay hidden" onclick="if(event.target===this)closeInstallHelp()">
+        <div class="modal-box install-help-box" onclick="event.stopPropagation()">
+            <div class="install-help-head">
+                <img src="assets/img/pwa/icon-192.png" alt="" class="install-app-banner-icon">
+                <h3>Installer Cosmos</h3>
+            </div>
+            <ol id="install-help-steps" class="install-help-steps"></ol>
+            <p id="install-help-note" class="install-help-note"></p>
+            <button type="button" class="btn-primary" onclick="closeInstallHelp()" style="width:100%;">J'ai compris</button>
+        </div>
+    </div>
+
     <!-- [PRESSE] Page d'un journal -->
     <div id="journal-page-modal" class="modal-overlay hidden cosmos-page-modal" onclick="if(event.target===this)closeJournalPage()">
         <div class="cosmos-page-shell" onclick="event.stopPropagation()">
