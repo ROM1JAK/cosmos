@@ -106,6 +106,8 @@ const MapOverlay = require('./models/MapOverlay');
 // ========== [BOURSE] ==========
 const Stock = require('./models/Stock');
 const TensionSnapshot = require('./models/TensionSnapshot');
+const SystemState = require('./models/SystemState');
+const { createDailyMarketScheduler } = require('./dailyMarket');
 
 // ========== [WIKI] ==========
 const WikiPage = require('./models/WikiPage');
@@ -380,6 +382,9 @@ mongoose.connection.once('open', async () => {
 
 	setTimeout(() => { archiveOldMessages(); }, 10 * 1000);
 	setInterval(() => { archiveOldMessages(); }, MESSAGE_ARCHIVE_INTERVAL_MS);
+
+	// Bourse + EDC : mise à jour automatique chaque jour à 00h00 (heure de Paris), ±0,1 % max
+	createDailyMarketScheduler({ io, mongoose, City, Stock, Post, SystemState, getEnrichedStocks, applyStockValueChange }).start();
 
 	try {
 		// Une seule requete au lieu d'un findOne par cite

@@ -4580,3 +4580,20 @@ body.article-reader-open .city-detail-panel { z-index: 610; }
 @media (max-width: 768px) {
     #top-nav #btn-install-app { color: var(--accent-soft); }
 }
+
+/* ==================== EDC — chiffres plus lisibles ==================== */
+/* Police de texte (DM Sans) au lieu de la police d'affichage, chiffres de largeur fixe */
+.city-card-edc-value,
+#cityDetailEDC,
+#ranking-edc .rank-value,
+.city-edc-chart .chart-bar-tooltip,
+.city-edc-full {
+    font-family: var(--font-main);
+    font-variant-numeric: tabular-nums lining-nums;
+    letter-spacing: 0;
+}
+.city-card-edc-value { font-size: 1.05rem; font-weight: 700; }
+#cityDetailEDC { font-size: 1.05rem; font-weight: 700; }
+#ranking-edc .rank-value { font-size: 0.84rem; font-weight: 700; }
+.city-edc-full { font-size: 0.68rem; }
+.city-edc-auto { margin-top: 4px; font-size: 0.6rem; color: var(--text-dim, #777); cursor: help; }
