@@ -1,7 +1,7 @@
 /* Service worker Cosmos : rend le site installable et affiche les notifications.
    Volontairement minimal : réseau d'abord (toujours la dernière version du site),
    le cache ne sert que de secours hors ligne, et seulement pour les fichiers du site. */
-const CACHE_NAME = 'cosmos-shell-v1';
+const CACHE_NAME = 'cosmos-shell-v2';
 const MAX_ENTRIES = 40;
 
 self.addEventListener('install', () => self.skipWaiting());

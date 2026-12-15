@@ -17,35 +17,100 @@ function safeSessionRemove(key) { try { sessionStorage.removeItem(key); } catch 
 /* ---------------------------------------------------------------------
    1. Appli installable (PWA)
    --------------------------------------------------------------------- */
-let deferredInstallPrompt = null;
+// Le signal « installable » est capté dans index.html (il arrive avant ce fichier)
+const INSTALL_BANNER_DISMISS_KEY = 'cosmos_install_banner_dismissed';
 
-if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {
-    navigator.serviceWorker.register('sw.js').catch(error => console.warn('Service worker non enregistré :', error && error.message));
+if ('serviceWorker' in navigator) {
     navigator.serviceWorker.addEventListener('message', event => {
         if (event.data && event.data.type === 'cosmos-notification-click') handleNotificationTarget(event.data.data || {});
     });
 }
 
-window.addEventListener('beforeinstallprompt', event => {
-    event.preventDefault();
-    deferredInstallPrompt = event;
-    document.getElementById('btn-install-app')?.classList.remove('hidden');
+function isCosmosAppInstalled() {
+    return (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) || navigator.standalone === true;
+}
+
+function getInstallPlatform() {
+    const ua = navigator.userAgent || '';
+    if (/FBAN|FBAV|Instagram|Discord|Snapchat|TikTok|Line\//i.test(ua)) return 'inapp';
+    if (/iPhone|iPad|iPod/i.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)) return 'ios';
+    if (/SamsungBrowser/i.test(ua)) return 'samsung';
+    if (/Android/i.test(ua)) return 'android';
+    return 'desktop';
+}
+
+function syncInstallUI() {
+    const button = document.getElementById('btn-install-app');
+    const banner = document.getElementById('install-app-banner');
+    const installed = isCosmosAppInstalled();
+    const platform = getInstallPlatform();
+    const canPrompt = !!window.__cosmosInstallPrompt;
+    // Sur téléphone, toujours proposé (avec mode d'emploi si besoin) ; sur ordi, seulement si le navigateur le permet
+    const available = !installed && (canPrompt || platform !== 'desktop');
+    button?.classList.toggle('hidden', !available);
+    const isPhone = platform !== 'desktop' && window.matchMedia('(max-width: 900px)').matches;
+    banner?.classList.toggle('hidden', !(available && isPhone && !safeLocalGet(INSTALL_BANNER_DISMISS_KEY)));
+}
+
+window.addEventListener('cosmos-installable', syncInstallUI);
+window.addEventListener('appinstalled', () => {
+    window.__cosmosInstallPrompt = null;
+    safeLocalSet(INSTALL_BANNER_DISMISS_KEY, 'installed');
+    syncInstallUI();
 });
 
-window.addEventListener('appinstalled', () => {
-    deferredInstallPrompt = null;
-    document.getElementById('btn-install-app')?.classList.add('hidden');
-});
+function dismissInstallBanner() {
+    safeLocalSet(INSTALL_BANNER_DISMISS_KEY, String(Date.now()));
+    document.getElementById('install-app-banner')?.classList.add('hidden');
+}
 
 async function installCosmosApp() {
-    if (!deferredInstallPrompt) return;
     if (typeof closeTopNavMenu === 'function') closeTopNavMenu();
-    const promptEvent = deferredInstallPrompt;
-    deferredInstallPrompt = null;
-    promptEvent.prompt();
-    try { await promptEvent.userChoice; } catch (e) { /* ignore */ }
-    document.getElementById('btn-install-app')?.classList.add('hidden');
+    const promptEvent = window.__cosmosInstallPrompt;
+    if (promptEvent) {
+        window.__cosmosInstallPrompt = null;
+        promptEvent.prompt();
+        try {
+            const choice = await promptEvent.userChoice;
+            if (choice && choice.outcome === 'accepted') safeLocalSet(INSTALL_BANNER_DISMISS_KEY, 'installed');
+        } catch (e) { /* ignore */ }
+        return syncInstallUI();
+    }
+    openInstallHelp();
 }
+
+const INSTALL_HELP = {
+    ios: {
+        steps: ['Ouvre Cosmos dans <strong>Safari</strong>.', 'Touche le bouton <strong>Partager</strong> <i class="fa-solid fa-arrow-up-from-bracket"></i> en bas de l\'écran.', 'Fais défiler et choisis <strong>« Sur l\'écran d\'accueil »</strong>.', 'Touche <strong>Ajouter</strong> : l\'icône Cosmos apparaît sur ton écran d\'accueil.'],
+        note: 'Sur iPhone, l\'installation ne peut se faire que par ce menu : Apple ne permet pas de bouton direct.'
+    },
+    android: {
+        steps: ['Ouvre Cosmos dans <strong>Chrome</strong>.', 'Touche le menu <strong>⋮</strong> en haut à droite.', 'Choisis <strong>« Installer l\'application »</strong> ou <strong>« Ajouter à l\'écran d\'accueil »</strong>.', 'Confirme : l\'icône Cosmos apparaît sur ton écran d\'accueil.'],
+        note: 'Si l\'option n\'apparaît pas, recharge la page une fois puis réessaie.'
+    },
+    samsung: {
+        steps: ['Touche le menu <strong>≡</strong> en bas de l\'écran.', 'Choisis <strong>« Ajouter la page à »</strong>.', 'Puis <strong>« Écran d\'accueil »</strong>.'],
+        note: ''
+    },
+    inapp: {
+        steps: ['Tu es dans le navigateur intégré d\'une appli (Discord, Instagram…), qui ne permet pas d\'installer.', 'Touche le menu <strong>⋮</strong> ou <strong>…</strong> et choisis <strong>« Ouvrir dans le navigateur »</strong>.', 'Puis touche <strong>Installer</strong> sur le bandeau Cosmos.'],
+        note: ''
+    },
+    desktop: {
+        steps: ['Dans Chrome ou Edge, clique sur l\'icône <strong>Installer</strong> à droite de la barre d\'adresse.', 'Ou ouvre le menu <strong>⋮</strong> → <strong>« Installer Cosmos »</strong>.'],
+        note: 'Firefox et Safari sur ordinateur ne permettent pas d\'installer un site.'
+    }
+};
+
+function openInstallHelp() {
+    const help = INSTALL_HELP[getInstallPlatform()] || INSTALL_HELP.android;
+    document.getElementById('install-help-steps').innerHTML = help.steps.map(step => `<li>${step}</li>`).join('');
+    const note = document.getElementById('install-help-note');
+    note.textContent = help.note;
+    note.classList.toggle('hidden', !help.note);
+    document.getElementById('install-help-modal')?.classList.remove('hidden');
+}
+function closeInstallHelp() { document.getElementById('install-help-modal')?.classList.add('hidden'); }
 
 /* ---------------------------------------------------------------------
    2. Notifications de MP (onglet en arrière-plan)
@@ -542,6 +607,7 @@ document.addEventListener('keydown', event => {
     if (!document.getElementById('world-frise-modal')?.classList.contains('hidden')) return closeWorldFrise();
 });
 
+syncInstallUI();
 document.getElementById('presseUrgency')?.addEventListener('change', togglePressePubSelect);
 togglePressePubSelect();
 syncMpNotificationToggle();

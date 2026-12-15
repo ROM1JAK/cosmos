@@ -4550,3 +4550,33 @@ body.article-reader-open .city-detail-panel { z-index: 610; }
 .cosmos-tension-alert-close { background: rgba(0,0,0,0.2); border: none; color: white; width: 30px; height: 30px; border-radius: 50%; cursor: pointer; flex-shrink: 0; }
 @keyframes tensionAlertPulse { 0%, 100% { box-shadow: inset 0 0 0 rgba(255,80,80,0); } 50% { box-shadow: inset 0 -2px 18px rgba(255,80,80,0.35); } }
 @media (prefers-reduced-motion: reduce) { .cosmos-tension-alert { animation: none; } }
+
+/* ==================== INSTALLER L'APPLI ==================== */
+.install-app-banner {
+    display: flex; align-items: center; gap: 10px;
+    padding: 8px 10px 8px 12px; flex-shrink: 0;
+    background: linear-gradient(90deg, rgba(108,99,255,0.22), rgba(108,99,255,0.08)), var(--bg-secondary);
+    border-bottom: 1px solid rgba(108,99,255,0.35);
+    position: relative; z-index: 405;
+}
+.install-app-banner.hidden { display: none !important; }
+.install-app-banner-icon { width: 36px; height: 36px; border-radius: 9px; flex-shrink: 0; }
+.install-app-banner-text { flex: 1; min-width: 0; display: flex; flex-direction: column; line-height: 1.25; }
+.install-app-banner-text strong { color: white; font-size: 0.86rem; }
+.install-app-banner-text span { color: var(--text-muted); font-size: 0.74rem; }
+.install-app-banner-btn {
+    flex-shrink: 0; min-height: 36px; padding: 6px 14px; border-radius: 999px; border: none;
+    background: var(--accent); color: white; font-family: var(--font-main); font-weight: 700; font-size: 0.8rem; cursor: pointer;
+}
+.install-app-banner-close { flex-shrink: 0; width: 32px; height: 32px; border-radius: 50%; border: none; background: transparent; color: var(--text-muted); cursor: pointer; }
+.install-help-box { max-width: 400px; width: calc(100vw - 32px); text-align: left; }
+.install-help-head { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }
+.install-help-head h3 { margin: 0; color: white; }
+.install-help-steps { margin: 0 0 12px; padding-left: 22px; display: flex; flex-direction: column; gap: 10px; color: #e6e6ea; font-size: 0.9rem; line-height: 1.45; }
+.install-help-steps strong { color: white; }
+.install-help-note { margin: 0 0 14px; font-size: 0.78rem; color: var(--text-muted); }
+#install-help-modal { z-index: 700; }
+/* Dans le menu ☰ du téléphone, le bouton d'installation ressort */
+@media (max-width: 768px) {
+    #top-nav #btn-install-app { color: var(--accent-soft); }
+}
